@@ -1,0 +1,60 @@
+name: Build BlurGuard release draft
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the tag matches the package version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne 'v0.4.0') { throw 'Update the package versions and the release template before tagging.' }
+      - name: Build and verify Windows packages
+        shell: pwsh
+        run: |
+          & ./tools/fetch-dependencies.ps1
+          & ./tools/build.ps1 -Mode Production
+          & ./tools/build-installer.ps1
+          & ./tools/write-checksums.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blurguard-win64
+          path: |
+            dist/BlurGuard-Setup-0.4.0.exe
+            dist/BlurGuard-0.4.0-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: blurguard-win64
+          path: release
+      - name: Attach packages to a draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if state="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            test "$state" = true
+            gh release upload "$GITHUB_REF_NAME" release/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* --verify-tag --draft --title "BlurGuard ${GITHUB_REF_NAME#v}" --notes-file docs/release-template.md
+          fi

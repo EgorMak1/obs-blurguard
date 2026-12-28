@@ -1,0 +1,16 @@
+/.deps/
+/build/
+/dist/
+/test-runs/
+/models/
+/.codex/
+/.agents/
+*.onnx
+*.mkv
+*.mp4
+*.log
+*.pfx
+*.pem
+.env
+.env.*
+__pycache__/

@@ -1,0 +1,61 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float2 sample_step;
+
+sampler_state clamped_linear {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct Vertex {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+Vertex transform(Vertex v)
+{
+	v.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+	return v;
+}
+
+float4 downsample(Vertex v) : TARGET
+{
+	float3 sum = float3(0.0, 0.0, 0.0);
+	for (int y = 0; y < 4; y++) {
+		for (int x = 0; x < 4; x++) {
+			float2 offset = (float2(x, y) - 1.5) * sample_step;
+			sum += image.Sample(clamped_linear, v.uv + offset).rgb;
+		}
+	}
+	return float4(sum / 16.0, 1.0);
+}
+
+float4 gaussian(Vertex v) : TARGET
+{
+	// Gaussian with sigma = 2 sample steps and radius = 6 steps.
+	float3 sum = image.Sample(clamped_linear, v.uv).rgb;
+	float weights[6] = {0.882497, 0.606531, 0.324652, 0.135335, 0.043937, 0.011109};
+	for (int i = 0; i < 6; i++) {
+		float2 offset = (i + 1) * sample_step;
+		sum += weights[i] * (image.Sample(clamped_linear, v.uv - offset).rgb +
+				     image.Sample(clamped_linear, v.uv + offset).rgb);
+	}
+	return float4(sum / 5.008122, 1.0);
+}
+
+technique Downsample
+{
+	pass {
+		vertex_shader = transform(v);
+		pixel_shader = downsample(v);
+	}
+}
+
+technique Gaussian
+{
+	pass {
+		vertex_shader = transform(v);
+		pixel_shader = gaussian(v);
+	}
+}
