@@ -1,5 +1,6 @@
 #include <obs.h>
 #include <util/platform.h>
+#include "audio-offset-activation.hpp"
 
 #include <array>
 #include <atomic>
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -31,7 +33,7 @@ void observe(void *opaque, size_t, audio_data *data)
 	}
 }
 
-bool run(int offsetMs, bool fullBuffer)
+bool run(int offsetMs, bool fullBuffer, bool changeDuringPlayback, bool activate)
 {
 	obs_audio_info2 settings{rate, SPEAKERS_MONO, 960, fullBuffer};
 	if (!obs_reset_audio2(&settings))
@@ -58,10 +60,12 @@ bool run(int offsetMs, bool fullBuffer)
 	auto *silence = obs_source_create(info.id, "Undelayed silent channel", nullptr, nullptr);
 	if (!tone || !silence)
 		return false;
-	obs_source_set_sync_offset(tone, offsetMs * 1'000'000LL);
+	if (!changeDuringPlayback)
+		obs_source_set_sync_offset(tone, offsetMs * 1'000'000LL);
 	obs_set_output_source(0, tone);
 	obs_set_output_source(1, silence);
 	Probe probe;
+	censor::AudioOffsetActivation activation;
 	obs_add_raw_audio_callback(0, nullptr, observe, &probe);
 	std::array<float, block> samples{}, zeros{};
 	obs_source_audio data{};
@@ -73,6 +77,12 @@ bool run(int offsetMs, bool fullBuffer)
 	const auto wall = std::chrono::steady_clock::now();
 	for (uint64_t n = 0; n < 520; ++n) {
 		std::this_thread::sleep_until(wall + std::chrono::milliseconds(n * 10));
+		if (changeDuringPlayback && n == 60) {
+			if (activate)
+				activation.attach(tone);
+			else
+				obs_source_set_sync_offset(tone, offsetMs * 1'000'000LL);
+		}
 		data.timestamp = start + n * 10'000'000;
 		data.data[0] = reinterpret_cast<const uint8_t *>(zeros.data());
 		obs_source_output_audio(silence, &data);
@@ -81,6 +91,8 @@ bool run(int offsetMs, bool fullBuffer)
 		obs_source_output_audio(tone, &data);
 	}
 	obs_remove_raw_audio_callback(0, observe, &probe);
+	if (activate)
+		activation.detach(tone);
 	obs_set_output_source(0, nullptr);
 	obs_set_output_source(1, nullptr);
 	obs_source_release(tone);
@@ -89,8 +101,8 @@ bool run(int offsetMs, bool fullBuffer)
 	if (!probe.onset)
 		return false;
 	const double delay = (int64_t(probe.onset.load()) - int64_t(start + ns)) / 1e6;
-	std::printf("Requested %d ms, measured %.2f ms at OBS mixed output (fixed 960 ms buffering: %s)\n",
-		    offsetMs, delay, fullBuffer ? "yes" : "no");
+	std::printf("Requested %d ms, measured %.2f ms at OBS mixed output (offset changed during playback: %s, fixed 960 ms buffering: %s)\n",
+		    offsetMs, delay, changeDuringPlayback ? "yes" : "no", fullBuffer ? "yes" : "no");
 	return std::abs(delay - offsetMs) <= 50;
 }
 }
@@ -99,7 +111,8 @@ int main(int argc, char **argv)
 {
 	if ((argc != 2 && argc != 3) || !obs_startup("en-US", nullptr, nullptr))
 		return 2;
-	const bool success = run(std::atoi(argv[1]), argc == 3);
+	const std::string_view mode = argc == 3 ? argv[2] : "";
+	const bool success = run(std::atoi(argv[1]), mode == "fixed", mode == "live" || mode == "rearm", mode == "rearm");
 	obs_shutdown();
 	return success ? 0 : 1;
 }

@@ -2,6 +2,8 @@
 
 #include <obs-module.h>
 
+#include "audio-offset-activation.hpp"
+
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -41,12 +43,14 @@ public:
 	}
 
 private:
-	static constexpr int64_t delay = 2'000'000'000;
+	static constexpr int64_t delay = AudioOffsetActivation::delay;
 	static constexpr char owner[] = "obs_censor_audio_owner";
 	static constexpr char original[] = "obs_censor_audio_original";
 	static constexpr char applied[] = "obs_censor_audio_applied";
 	inline static std::mutex mutex_;
 	std::string assigned_;
+	AudioOffsetActivation activation_;
+	bool attached_{};
 
 	static bool isSupported(obs_source_t *target, obs_source_t *parent)
 	{
@@ -55,16 +59,24 @@ private:
 			      std::strcmp(id, "wasapi_process_output_capture") == 0);
 	}
 
-	static void apply(obs_source_t *filter, obs_source_t *target)
+	void apply(obs_source_t *filter, obs_source_t *target)
 	{
+		if (attached_)
+			return;
 		auto *data = obs_source_get_private_settings(target);
 		const auto offset = obs_source_get_sync_offset(target);
-		// Respect offsets already set by the user or another filter.
-		if (!*obs_data_get_string(data, owner) && offset == 0) {
+		const auto *currentOwner = obs_data_get_string(data, owner);
+		const bool unowned = !*currentOwner;
+		const bool ours = !unowned && std::strcmp(currentOwner, obs_source_get_uuid(filter)) == 0;
+		if (unowned && (offset == 0 || offset == delay)) {
 			obs_data_set_string(data, owner, obs_source_get_uuid(filter));
 			obs_data_set_int(data, original, offset);
 			obs_data_set_int(data, applied, delay);
-			obs_source_set_sync_offset(target, delay);
+			activation_.attach(target);
+			attached_ = true;
+		} else if (ours && (offset == 0 || offset == delay || offset == AudioOffsetActivation::stagingOffset)) {
+			activation_.attach(target);
+			attached_ = true;
 		}
 		obs_data_release(data);
 	}
@@ -75,11 +87,16 @@ private:
 			return;
 		auto *target = obs_get_source_by_uuid(assigned_.c_str());
 		assigned_.clear();
+		const bool wasAttached = attached_;
+		attached_ = false;
 		if (!target)
 			return;
+		if (wasAttached)
+			activation_.detach(target);
 		auto *data = obs_source_get_private_settings(target);
 		if (std::strcmp(obs_data_get_string(data, owner), obs_source_get_uuid(filter)) == 0) {
-			if (obs_source_get_sync_offset(target) == obs_data_get_int(data, applied))
+			const auto offset = obs_source_get_sync_offset(target);
+			if (offset == obs_data_get_int(data, applied) || offset == AudioOffsetActivation::stagingOffset)
 				obs_source_set_sync_offset(target, obs_data_get_int(data, original));
 			obs_data_unset_user_value(data, owner);
 			obs_data_unset_user_value(data, original);

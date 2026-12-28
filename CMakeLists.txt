@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(BlurGuard VERSION 0.4.0 LANGUAGES CXX)
+project(BlurGuard VERSION 0.4.1 LANGUAGES CXX)
 
 option(CENSOR_CORE_ONLY "Build the timeline checks without OBS" OFF)
 option(OBS_CENSOR_TEST_BUILD "Build the separate deterministic diagnostic module" OFF)
@@ -35,6 +35,7 @@ enable_language(RC)
 
 if(BUILD_TESTING)
   add_executable(audio-offset-probe EXCLUDE_FROM_ALL tests/audio-offset.cpp)
+  target_include_directories(audio-offset-probe PRIVATE src)
   target_link_libraries(audio-offset-probe PRIVATE OBS::libobs)
   censor_compile(audio-offset-probe)
 endif()

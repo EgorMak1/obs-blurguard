@@ -1,6 +1,6 @@
 # BlurGuard for OBS Studio
 
-[Русский](README.md) · English
+[Русский](README.md) · English · [Releases](https://github.com/EgorMak1/obs-blurguard/releases)
 
 BlurGuard is a Windows OBS Studio effect filter. It analyzes a selected window or display with NudeNet and blurs the full capture when it detects nudity. Separate scene sources such as your microphone, webcam and overlays can continue independently. The analysis runs locally using ONNX Runtime and DirectML.
 
@@ -28,6 +28,6 @@ Advanced controls include detection sensitivity, how long blur stays on after de
 
 ## Limitations
 
-Detection can miss scenes or produce false positives. Check the filter in a short local recording before going live. An unloaded or disabled filter leaves the capture unprotected. Audio sync may depend on the OBS capture configuration and is under investigation for some Windows setups.
+Detection can miss scenes or produce false positives. Check the filter in a short local recording before going live. An unloaded or disabled filter leaves the capture unprotected. Version 0.4.1-beta.1 addresses an OBS 33.0.3 offset issue when attaching to an application that is already playing audio. Verify A/V sync with your own capture devices and sources.
 
 [Build instructions](docs/build.md) · [Third-party notices](docs/third-party.md) · [Changelog](CHANGELOG.md)
