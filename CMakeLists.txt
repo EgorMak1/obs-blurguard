@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(BlurGuard VERSION 0.4.1 LANGUAGES CXX)
+project(BlurGuard VERSION 0.4.2 LANGUAGES CXX)
 
 option(CENSOR_CORE_ONLY "Build the timeline checks without OBS" OFF)
 option(OBS_CENSOR_TEST_BUILD "Build the separate deterministic diagnostic module" OFF)
@@ -66,6 +66,11 @@ if(OBS_CENSOR_TEST_BUILD)
       --modify "PATH=path_list_prepend:${censor_obs_runtime}/bin/64bit"
       "$<TARGET_FILE:obs-pixels>" "$<TARGET_FILE:${module}>" "${CMAKE_CURRENT_BINARY_DIR}/no-effect" fallback)
     set_tests_properties(obs-pixels-no-effect PROPERTIES TIMEOUT 35
+      WORKING_DIRECTORY "${censor_obs_runtime}/bin/64bit")
+    add_test(NAME obs-pixels-blackout COMMAND "${CMAKE_COMMAND}" -E env
+      --modify "PATH=path_list_prepend:${censor_obs_runtime}/bin/64bit"
+      "$<TARGET_FILE:obs-pixels>" "$<TARGET_FILE:${module}>" "${CMAKE_CURRENT_SOURCE_DIR}/data" blackout)
+    set_tests_properties(obs-pixels-blackout PROPERTIES TIMEOUT 35
       WORKING_DIRECTORY "${censor_obs_runtime}/bin/64bit")
   endif()
 else()

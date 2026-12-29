@@ -45,7 +45,7 @@ foreach ($variant in $variants) {
     Invoke-Checked $cmake @('--install', $build, '--config', 'Release', '--prefix', $stage)
     $dist = Join-Path $root 'dist'
     New-Item -ItemType Directory -Force $dist | Out-Null
-    $archive = if ($variant -eq 'Test') { 'BlurGuard-test-0.4.1-beta.1-win64.zip' } else { 'BlurGuard-0.4.1-beta.1-win64.zip' }
+    $archive = if ($variant -eq 'Test') { 'BlurGuard-test-0.4.2-beta.1-win64.zip' } else { 'BlurGuard-0.4.2-beta.1-win64.zip' }
     $zip = Join-Path $dist $archive
     Compress-Archive -LiteralPath (Join-Path $stage $module) -DestinationPath $zip -Force
     Get-FileHash -LiteralPath $zip

@@ -230,7 +230,7 @@ obs_hotkey_id findHotkey()
 	return found;
 }
 
-bool run(const char *modulePath, const char *dataPath, bool fallback, bool monitor)
+bool run(const char *modulePath, const char *dataPath, bool fallback, bool monitor, bool blackout)
 {
 	obs_video_info video{};
 	video.graphics_module = "./libobs-d3d11.dll";
@@ -253,7 +253,7 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 	}
 
 	Audit test;
-	test.fallback = fallback;
+	test.fallback = fallback || blackout;
 	audit = &test;
 	obs_source_info info{};
 	info.id = monitor ? "monitor_capture" : "window_capture";
@@ -279,7 +279,11 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 	auto *underlay = obs_source_create(info.id, "Green underlay", settings, nullptr);
 	obs_data_release(settings);
 	auto *pattern = obs_source_create(info.id, "Frame numbers", nullptr, nullptr);
-	auto *filter = obs_source_create_private("obs_censor_test_filter", "Diagnostic filter", nullptr);
+	auto *filterSettings = obs_data_create();
+	if (blackout)
+		obs_data_set_int(filterSettings, "blur", 100);
+	auto *filter = obs_source_create_private("obs_censor_test_filter", "Diagnostic filter", filterSettings);
+	obs_data_release(filterSettings);
 	auto *scene = obs_scene_create("OBS Censor pixel audit");
 	if (!underlay || !pattern || !filter || !scene) {
 		std::fputs("Could not create audit sources.\n", stderr);
@@ -338,7 +342,7 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 		    double(test.maxLateness.load()) / 1e6, test.errors.load());
 	return audited && manualVerified && !test.errors && test.clean >= 100 && test.startupBlack >= 90 &&
 	       test.scheduledBlack >= 29 && test.singleBlack && test.seriesFirstBlack && test.holdBlack >= 55 &&
-	       (fallback || (test.motion[0] >= 30 && test.motion[1] >= 30)) &&
+	       (test.fallback || (test.motion[0] >= 30 && test.motion[1] >= 30)) &&
 	       test.maxLateness < 50'000'000;
 }
 
@@ -353,7 +357,8 @@ int main(int argc, char **argv)
 	if (!obs_startup("en-US", nullptr, nullptr))
 		return 1;
 	const bool passed = run(argv[1], argv[2], argc == 4 && std::strcmp(argv[3], "fallback") == 0,
-				argc == 4 && std::strcmp(argv[3], "monitor") == 0);
+				argc == 4 && std::strcmp(argv[3], "monitor") == 0,
+				argc == 4 && std::strcmp(argv[3], "blackout") == 0);
 	obs_shutdown();
 	return passed ? 0 : 1;
 }

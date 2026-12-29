@@ -3,6 +3,7 @@
 #endif
 #include <obs-module.h>
 #include <graphics/vec4.h>
+#include "blur-scale.hpp"
 #include <graphics/vec2.h>
 #include <util/bmem.h>
 #include <util/platform.h>
@@ -134,17 +135,17 @@ public:
 	{
 		if (!texture || !load())
 			return false;
-		// Fixed normalized resolution and sigma (6% of each dimension).
-		constexpr Size reduced{96, 54};
-		const float step = 0.03f * float(intensity) / 100.0f;
+		const Size source{gs_texture_get_width(texture), gs_texture_get_height(texture)};
+		const auto plan = censor::blurScale(source.width, source.height, intensity);
+		const Size work{plan.width, plan.height};
 		gs_blend_state_push();
 		gs_enable_blending(false);
-		const bool ok = renderPass(targets_[0], reduced, texture, "Downsample",
-					   0.25f / reduced.width, 0.25f / reduced.height) &&
-			renderPass(targets_[1], reduced, gs_texrender_get_texture(targets_[0]),
-				   "Gaussian", step, 0.0f) &&
-			renderPass(targets_[0], reduced, gs_texrender_get_texture(targets_[1]),
-				   "Gaussian", 0.0f, step) &&
+		const bool sized = source == work || renderPass(targets_[0], work, texture, "Downsample",
+								0.25f / work.width, 0.25f / work.height);
+		const bool ok = sized &&
+			renderPass(targets_[1], work, source == work ? texture : gs_texrender_get_texture(targets_[0]),
+				   "Gaussian", plan.step, 0.0f) &&
+			renderPass(targets_[0], work, gs_texrender_get_texture(targets_[1]), "Gaussian", 0.0f, plan.step) &&
 			drawTexture(gs_texrender_get_texture(targets_[0]), output, true);
 		gs_blend_state_pop();
 		return ok;
@@ -537,7 +538,8 @@ public:
 	void update(obs_data_t *settings)
 	{
 #ifdef OBS_CENSOR_TEST_BUILD
-		(void)settings;
+		if (obs_data_has_user_value(settings, "blur"))
+			blurIntensity_ = static_cast<int>(std::clamp(obs_data_get_int(settings, "blur"), 0ll, 100ll));
 #else
 		try {
 			audio_.update(source_, obs_data_get_string(settings, "audio_source"));
@@ -820,7 +822,7 @@ public:
 			recordOutput("Status.ZeroBlur", actual, selection.detection, false, selection.frame);
 			return;
 		}
-		const bool blurred = intensity && blur_->draw(texture, output, intensity);
+		const bool blurred = intensity > 0 && intensity < 100 && blur_->draw(texture, output, intensity);
 		if (!blurred)
 			drawBlack(output);
 		recordOutput(reasonText(reason), actual, selection.detection, blurred, selection.frame);
@@ -1149,7 +1151,7 @@ private:
 	obs_hotkey_id hotkey_{OBS_INVALID_HOTKEY_ID};
 	std::atomic<bool> manual_{false};
 	std::atomic<bool> resetRequested_{true};
-	std::atomic<int> blurIntensity_{100};
+	std::atomic<int> blurIntensity_{99};
 	std::atomic<uint32_t> timingMs_{(1000u << 16) | 2000u};
 	mutable std::mutex statusMutex_;
 	OutputHistory history_{};

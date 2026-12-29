@@ -1,5 +1,6 @@
 #include "timeline.hpp"
 #include "identity.hpp"
+#include "blur-scale.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -180,5 +181,14 @@ int main()
 	missing_late_and_reset();
 	overload_and_wrap();
 	configurable_intervals();
+	auto previous = blurScale(1920, 1080, 1);
+	check(previous.width == 1920 && previous.height == 1080, "weak blur retains full working resolution");
+	for (int intensity = 2; intensity <= 99; ++intensity) {
+		const auto next = blurScale(1920, 1080, intensity);
+		check(next.step > previous.step && next.width <= previous.width && next.height <= previous.height,
+		      "blur radius grows and resolution adapts monotonically");
+		previous = next;
+	}
+	check(previous.width == 96 && previous.height == 54, "maximum blur retains the former working dimensions");
 	std::cout << "Timeline checks passed\n";
 }
