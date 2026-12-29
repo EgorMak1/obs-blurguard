@@ -17,7 +17,7 @@ jobs:
       - name: Verify the tag matches the package version
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne 'v0.4.2-beta.1') { throw 'Update the package versions and the release template before tagging.' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne 'v0.4.3-beta.1') { throw 'Update the package versions and the release template before tagging.' }
       - name: Build and verify Windows packages
         shell: pwsh
         run: |
@@ -29,8 +29,8 @@ jobs:
         with:
           name: blurguard-win64
           path: |
-            dist/BlurGuard-Setup-0.4.2-beta.1.exe
-            dist/BlurGuard-0.4.2-beta.1-win64.zip
+            dist/BlurGuard-Setup-0.4.3-beta.1.exe
+            dist/BlurGuard-0.4.3-beta.1-win64.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
 

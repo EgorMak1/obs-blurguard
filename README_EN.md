@@ -19,7 +19,7 @@ BlurGuard is a Windows OBS Studio effect filter. It analyzes a selected window o
 ## Setup
 
 1. Add a Window Capture or Display Capture and add **BlurGuard** as its effect filter.
-2. Select a model and set blur strength. The default is 75%. A setting of 0% leaves detected content visible.
+2. Select a model and set blur strength. The default is 50%. The hotkey uses the saved setting. At 0%, detected content remains visible.
 3. Use **Add Existing** to reuse one filtered capture in another scene. Add the webcam and overlays as separate sources and check that no separate copy of the same capture bypasses the filter.
 4. Choose the movie audio source in advanced settings. Use a single application audio capture path. The current version uses OBS's audio sync offset. Verify A/V sync in a saved local recording and leave the general streaming delay disabled for this purpose.
 5. Assign the manual coverage hotkey in OBS under **Settings → Hotkeys**.

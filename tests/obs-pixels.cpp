@@ -122,6 +122,42 @@ void renderPattern(void *data, gs_effect_t *)
 
 bool black(const uint8_t *pixel) { return pixel[0] <= 5 && pixel[1] <= 5 && pixel[2] <= 5; }
 
+void inspectIndependent(void *data, video_data *frame)
+{
+	auto &test = *static_cast<Audit *>(data);
+	const auto captured = test.captured.load(std::memory_order_acquire);
+	if (!captured || frame->timestamp < test.captureTime[1])
+		return;
+	const auto *center = frame->data[0] + (height / 2) * frame->linesize[0] + (width / 2) * 4;
+	const auto autoStart = test.resumeFrom.load();
+	if (autoStart) {
+		if (frame->timestamp < autoStart + 100'000'000)
+			return;
+		if (frame->timestamp < autoStart + 1'950'000'000) {
+			black(center) ? ++test.startupBlack : ++test.errors;
+		} else if (frame->timestamp >= autoStart + 2'200'000'000 && !black(center)) {
+			++test.resumed;
+		}
+		return;
+	}
+	const auto manualStart = test.manualStart.load();
+	if (manualStart) {
+		if (frame->timestamp >= manualStart)
+			black(center) ? ++test.manualBlack : ++test.errors;
+		return;
+	}
+	uint32_t visible = 0;
+	for (uint32_t bit = 0; bit < bitCount; ++bit) {
+		const auto *pixel = frame->data[0] + 12 * frame->linesize[0] +
+			(markerInset + bit * bitWidth + 12) * 4;
+		if (pixel[1] >= 180)
+			visible |= 1u << bit;
+	}
+	if (visible && visible <= captured && frame->timestamp >= test.captureTime[visible] &&
+	    frame->timestamp - test.captureTime[visible] < 50'000'000)
+		++test.clean;
+}
+
 void inspectFrame(void *data, video_data *frame)
 {
 	auto &test = *static_cast<Audit *>(data);
@@ -230,7 +266,7 @@ obs_hotkey_id findHotkey()
 	return found;
 }
 
-bool run(const char *modulePath, const char *dataPath, bool fallback, bool monitor, bool blackout)
+bool run(const char *modulePath, const char *dataPath, bool fallback, bool monitor, bool blackout, bool independent)
 {
 	obs_video_info video{};
 	video.graphics_module = "./libobs-d3d11.dll";
@@ -280,8 +316,10 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 	obs_data_release(settings);
 	auto *pattern = obs_source_create(info.id, "Frame numbers", nullptr, nullptr);
 	auto *filterSettings = obs_data_create();
-	if (blackout)
+	if (blackout || independent)
 		obs_data_set_int(filterSettings, "blur", 100);
+	if (independent)
+		obs_data_set_int(filterSettings, "operating_mode", 1);
 	auto *filter = obs_source_create_private("obs_censor_test_filter", "Diagnostic filter", filterSettings);
 	obs_data_release(filterSettings);
 	auto *scene = obs_scene_create("OBS Censor pixel audit");
@@ -296,10 +334,12 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 	obs_source_filter_add(pattern, filter);
 	auto *underlayItem = obs_scene_add(scene, underlay);
 	auto *patternItem = obs_scene_add(scene, pattern);
-	obs_add_raw_video_callback(nullptr, inspectFrame, &test);
+	const auto callback = independent ? inspectIndependent : inspectFrame;
+	obs_add_raw_video_callback(nullptr, callback, &test);
 	obs_set_output_source(0, obs_scene_get_source(scene));
 
-	const bool audited = waitFor(test.inspected, auditThrough, std::chrono::seconds(20));
+	const bool audited = independent ? waitFor(test.clean, 20, std::chrono::seconds(4))
+					 : waitFor(test.inspected, auditThrough, std::chrono::seconds(20));
 	const auto hotkey = findHotkey();
 	bool manualVerified = false;
 	if (audited && hotkey != OBS_INVALID_HOTKEY_ID) {
@@ -309,6 +349,16 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 		obs_hotkey_inject_event(shortcut, false);
 		test.manualStart = os_gettime_ns() + 120'000'000;
 		const bool closed = waitFor(test.manualBlack, 12, std::chrono::seconds(3));
+		if (independent) {
+			test.resumeFrom = obs_get_video_frame_time();
+			obs_hotkey_inject_event(shortcut, true);
+			obs_hotkey_inject_event(shortcut, false);
+			auto *updated = obs_data_create();
+			obs_data_set_int(updated, "operating_mode", 0);
+			obs_source_update(filter, updated);
+			obs_data_release(updated);
+			manualVerified = closed && waitFor(test.resumed, 8, std::chrono::seconds(5));
+		} else {
 		// Release between renders. A tick's timestamp can precede its actual draw.
 		obs_queue_task(OBS_TASK_GRAPHICS, [](void *data) {
 			auto &state = *static_cast<Audit *>(data);
@@ -320,9 +370,10 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 			obs_hotkey_inject_event(release, false);
 		}, &test, true);
 		manualVerified = closed && waitFor(test.resumed, 12, std::chrono::seconds(3));
+		}
 	}
 
-	obs_remove_raw_video_callback(inspectFrame, &test);
+	obs_remove_raw_video_callback(callback, &test);
 	obs_set_output_source(0, nullptr);
 	obs_queue_task(OBS_TASK_GRAPHICS, [](void *) {}, nullptr, true);
 	obs_sceneitem_remove(patternItem);
@@ -340,6 +391,8 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 		    test.scheduledBlack.load(), test.singleBlack.load(), test.seriesFirstBlack.load(), test.holdBlack.load(),
 		    test.manualBlack.load(), test.resumed.load(), test.motion[0].load(), test.motion[1].load(),
 		    double(test.maxLateness.load()) / 1e6, test.errors.load());
+	if (independent)
+		return audited && manualVerified && !test.errors && test.startupBlack >= 80;
 	return audited && manualVerified && !test.errors && test.clean >= 100 && test.startupBlack >= 90 &&
 	       test.scheduledBlack >= 29 && test.singleBlack && test.seriesFirstBlack && test.holdBlack >= 55 &&
 	       (test.fallback || (test.motion[0] >= 30 && test.motion[1] >= 30)) &&
@@ -358,7 +411,8 @@ int main(int argc, char **argv)
 		return 1;
 	const bool passed = run(argv[1], argv[2], argc == 4 && std::strcmp(argv[3], "fallback") == 0,
 				argc == 4 && std::strcmp(argv[3], "monitor") == 0,
-				argc == 4 && std::strcmp(argv[3], "blackout") == 0);
+				argc == 4 && std::strcmp(argv[3], "blackout") == 0,
+				argc == 4 && std::strcmp(argv[3], "independent") == 0);
 	obs_shutdown();
 	return passed ? 0 : 1;
 }

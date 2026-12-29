@@ -251,8 +251,6 @@ public:
 	void start()
 	{
 		try {
-			for (auto &job : jobs_)
-				job.bgra.resize(inputPixels * 4);
 			thread_ = std::thread([this] { run(); });
 		} catch (const std::exception &error) {
 			blog(LOG_ERROR, "[BlurGuard] Analysis worker failed to start: %s", error.what());
@@ -335,8 +333,7 @@ private:
 	void runLoop()
 	{
 		Job job;
-		job.bgra.resize(inputPixels * 4);
-		std::vector<float> input(inputPixels * 3);
+		std::vector<float> input;
 		std::unique_ptr<Detector> detector;
 		uint64_t activeVersion = 0;
 		Model model = Model::detail;
@@ -375,8 +372,20 @@ private:
 					}
 				}
 				lock.lock();
-				if (modelVersion_ == activeVersion)
+				if (modelVersion_ == activeVersion) {
+					if (next == ModelState::ready) {
+						job.bgra.resize(inputPixels * 4);
+						input.resize(inputPixels * 3);
+						for (auto &slot : jobs_)
+							slot.bgra.resize(inputPixels * 4);
+					} else {
+						job = {};
+						std::vector<float>().swap(input);
+						for (auto &slot : jobs_)
+							slot = {};
+					}
 					state_ = next;
+				}
 				continue;
 			}
 
@@ -510,6 +519,8 @@ std::string clockText(std::time_t timestamp)
 	return buf;
 }
 
+enum class OperatingMode { automatic, manual, switching };
+
 class Filter {
 public:
 	explicit Filter(obs_source_t *source) : source_(source) {}
@@ -522,6 +533,7 @@ public:
 		unregisterHotkey();
 		obs_enter_graphics();
 		releaseTargets();
+		gs_texrender_destroy(manualTarget_);
 		blur_.reset();
 		obs_leave_graphics();
 	}
@@ -537,12 +549,21 @@ public:
 
 	void update(obs_data_t *settings)
 	{
+		const auto requested = obs_data_get_int(settings, "operating_mode") == 1
+			? OperatingMode::manual : OperatingMode::automatic;
+		if (operatingMode_.load() != requested) {
+			operatingMode_ = OperatingMode::switching;
+			resetRequested_ = true;
+		}
 #ifdef OBS_CENSOR_TEST_BUILD
 		if (obs_data_has_user_value(settings, "blur"))
 			blurIntensity_ = static_cast<int>(std::clamp(obs_data_get_int(settings, "blur"), 0ll, 100ll));
 #else
 		try {
-			audio_.update(source_, obs_data_get_string(settings, "audio_source"));
+			if (requested == OperatingMode::manual)
+				audio_.restore(source_);
+			else
+				audio_.update(source_, obs_data_get_string(settings, "audio_source"));
 			blurIntensity_ = static_cast<int>(std::clamp(obs_data_get_int(settings, "blur"), 0ll, 100ll));
 			const auto duration = [](obs_data_t *data, const char *key, long long maximum) {
 				return static_cast<uint32_t>(std::clamp(obs_data_get_int(data, key), 0ll, maximum));
@@ -559,8 +580,10 @@ public:
 				obs_data_set_int(settings, "model", 640);
 			const bool fast = obs_data_get_int(settings, "model") == 320;
 			const auto model = fast ? Model::fast : Model::detail;
-			std::string path = obs_data_get_string(settings, fast ? "model_path_320" : "model_path");
-			if (path.empty()) {
+			std::string path;
+			if (requested == OperatingMode::automatic)
+				path = obs_data_get_string(settings, fast ? "model_path_320" : "model_path");
+			if (requested == OperatingMode::automatic && path.empty()) {
 				char *local = obs_module_file(fast ? "models/320n.onnx" : "models/640m.onnx");
 				if (local) {
 					std::unique_ptr<char, decltype(&bfree)> file(local, bfree);
@@ -582,10 +605,12 @@ public:
 		} catch (const std::exception &error) {
 			blog(LOG_ERROR, "[BlurGuard] Model settings could not be updated: %s", error.what());
 			modelSettingsError_ = true;
+			operatingMode_ = requested;
 			return;
 		}
 		modelSettingsError_ = false;
 #endif
+		operatingMode_ = requested;
 	}
 
 	void connectParent(obs_source_t *parent, bool attach)
@@ -633,7 +658,7 @@ public:
 #ifndef OBS_CENSOR_TEST_BUILD
 		text = obs_module_text(side == 320 ? "Fast" : "Detail");
 		text += " · ";
-		text += obs_module_text(modelReason(model));
+		text += obs_module_text(operatingMode_.load() == OperatingMode::manual ? "Mode.Manual" : modelReason(model));
 		text += "\n";
 		text += obs_module_text("Capture");
 		if (state.size.width && state.size.height) {
@@ -706,6 +731,27 @@ public:
 			mask("Status.Source");
 			return;
 		}
+		const auto mode = operatingMode_.load();
+		if (mode == OperatingMode::switching) {
+			clearSession();
+			mask("Status.Switch");
+			return;
+		}
+		if (mode == OperatingMode::manual) {
+			clearSession();
+			actual = {obs_source_get_base_width(parent), obs_source_get_base_height(parent)};
+			if (!manual_.load() && operatingMode_.load() == OperatingMode::manual) {
+				releaseManualTarget();
+				obs_source_skip_video_filter(source_);
+				recordOutput("Status.ManualLive", actual, {});
+			} else if (operatingMode_.load() == OperatingMode::manual) {
+				renderManual(parent, actual, output);
+			} else {
+				mask("Status.Switch");
+			}
+			return;
+		}
+		releaseManualTarget();
 		const Size native{obs_source_get_base_width(parent), obs_source_get_base_height(parent)};
 		const auto tick = obs_get_video_frame_time();
 		const bool invalidated = resetRequested_.exchange(false);
@@ -829,6 +875,34 @@ public:
 	}
 
 private:
+	void releaseManualTarget()
+	{
+		if (manualTarget_) {
+			gs_texrender_destroy(manualTarget_);
+			manualTarget_ = nullptr;
+		}
+	}
+
+	void renderManual(obs_source_t *parent, Size native, Size output)
+	{
+		const auto strength = blurIntensity_.load();
+		bool blurred = false;
+		if (strength > 0 && strength < 100 && native.width && native.height &&
+		    gs_get_device_type() == GS_DEVICE_DIRECT3D_11 &&
+		    obs_source_get_color_space(parent, 0, nullptr) == GS_CS_SRGB) {
+			const auto pixels = native.width > maxWidth || native.height > maxHeight
+				? fit(native, {maxWidth, maxHeight}) : native;
+			if (beginTarget(manualTarget_, pixels, native)) {
+				obs_source_video_render(parent);
+				gs_texrender_end(manualTarget_);
+				blurred = blur_->draw(gs_texrender_get_texture(manualTarget_), output, strength);
+			}
+		}
+		if (!blurred)
+			drawBlack(output);
+		recordOutput("Status.Manual", native, {}, blurred);
+	}
+
 	void recordOutput(const char *reason, Size size, Detection hit, bool blurred = false,
 			  std::optional<Frame> frame = {})
 	{
@@ -846,7 +920,8 @@ private:
 		}
 #endif
 		const auto now = std::time(nullptr);
-		const int mode = key == "Status.Clear" ? 0 : blurred ? 1 : 2;
+		const bool clear = key == "Status.Clear" || key == "Status.ManualLive";
+		const int mode = clear ? 0 : blurred ? 1 : 2;
 		if ((mode != loggedMode_ || key != loggedReason_) && tick >= nextTransitionLog_) {
 			blog(LOG_INFO, "[BlurGuard] output=%s reason=%s capture_ms=%llu session=%llu frame=%llu",
 			     mode == 0 ? "clear" : mode == 1 ? "blur" : "black", reason,
@@ -862,7 +937,7 @@ private:
 			state.changed = now;
 			state.blurred = blurred;
 		}
-		if (key != "Status.Clear") {
+		if (!clear) {
 			state.last = reason;
 			state.lastTime = now;
 			state.lastBlurred = blurred;
@@ -901,6 +976,8 @@ private:
 #ifndef OBS_CENSOR_TEST_BUILD
 	void updateAudio()
 	{
+		if (operatingMode_.load() != OperatingMode::automatic)
+			return;
 		auto *settings = obs_source_get_settings(source_);
 		audio_.update(source_, obs_data_get_string(settings, "audio_source"));
 		obs_data_release(settings);
@@ -1152,6 +1229,8 @@ private:
 	std::atomic<bool> manual_{false};
 	std::atomic<bool> resetRequested_{true};
 	std::atomic<int> blurIntensity_{99};
+	std::atomic<OperatingMode> operatingMode_{OperatingMode::automatic};
+	gs_texrender_t *manualTarget_{};
 	std::atomic<uint32_t> timingMs_{(1000u << 16) | 2000u};
 	mutable std::mutex statusMutex_;
 	OutputHistory history_{};
@@ -1197,6 +1276,10 @@ obs_properties_t *properties(void *data)
 {
 	auto *props = obs_properties_create();
 #ifndef OBS_CENSOR_TEST_BUILD
+	auto *operatingMode = obs_properties_add_list(props, "operating_mode", obs_module_text("OperatingMode"),
+						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(operatingMode, obs_module_text("Mode.Auto"), 0);
+	obs_property_list_add_int(operatingMode, obs_module_text("Mode.Manual"), 1);
 	auto *model = obs_properties_add_list(props, "model", obs_module_text("Model"),
 					      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(model, obs_module_text("Fast"), 320);
@@ -1270,8 +1353,9 @@ bool obs_module_load(void)
 #else
 	info.id = "obs_censor_filter";
 	info.get_defaults = [](obs_data_t *settings) {
+		obs_data_set_default_int(settings, "operating_mode", 0);
 		obs_data_set_default_int(settings, "model", 320);
-		obs_data_set_default_int(settings, "blur", 75);
+		obs_data_set_default_int(settings, "blur", 50);
 		obs_data_set_default_int(settings, "sensitivity", 75);
 		obs_data_set_default_int(settings, "hold_ms", 2000);
 		obs_data_set_default_int(settings, "lead_ms", 1000);
