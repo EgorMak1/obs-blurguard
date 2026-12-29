@@ -4,6 +4,7 @@
 #include <obs-module.h>
 #include <graphics/vec4.h>
 #include "blur-scale.hpp"
+#include "resource-idle.hpp"
 #include <graphics/vec2.h>
 #include <util/bmem.h>
 #include <util/platform.h>
@@ -239,31 +240,50 @@ class AnalysisWorker {
 public:
 	~AnalysisWorker()
 	{
-		{
-			std::lock_guard lock(mutex_);
-			stopping_ = true;
-		}
-		wake_.notify_one();
+		stop();
 		if (thread_.joinable())
 			thread_.join();
 	}
 
-	void start()
+	// A running inference is allowed to finish. Reaping never waits for it.
+	void stop()
 	{
-		try {
-			thread_ = std::thread([this] { run(); });
-		} catch (const std::exception &error) {
-			blog(LOG_ERROR, "[BlurGuard] Analysis worker failed to start: %s", error.what());
-			state_ = ModelState::error;
-		}
+		std::lock_guard lock(mutex_);
+		stopping_ = true;
+		++captureEpoch_;
+		queued_ = available_ = 0;
+		state_ = ModelState::empty;
+		wake_.notify_one();
 	}
 
 	bool configure(const char *path, Model model, int sensitivity, bool hideMaleBreast,
-		       std::atomic<bool> &resetRequested)
+		       std::atomic<bool> &resetRequested, bool &restartPending)
 	{
-		std::lock_guard lock(mutex_);
-		if (!thread_.joinable())
+		restartPending = false;
+		if (!*path) {
+			stop();
 			return false;
+		}
+		std::lock_guard lock(mutex_);
+		if (thread_.joinable() && finished_.load())
+			thread_.join();
+		if (thread_.joinable() && stopping_) {
+			restartPending = true;
+			return false;
+		}
+		if (!thread_.joinable()) {
+			stopping_ = false;
+			finished_ = false;
+			path_.clear();
+			modelVersion_ = 0;
+			try {
+				thread_ = std::thread([this] { run(); });
+			} catch (const std::exception &error) {
+				blog(LOG_ERROR, "[BlurGuard] Analysis worker failed to start: %s", error.what());
+				state_ = ModelState::error;
+				return false;
+			}
+		}
 		const bool modelChanged = path_ != path || model_ != model;
 		if (!modelChanged && sensitivity_ == sensitivity && hideMaleBreast_ == hideMaleBreast)
 			return false;
@@ -328,6 +348,13 @@ private:
 			blog(LOG_ERROR, "[BlurGuard] Analysis worker stopped: %s", error.what());
 			state_ = ModelState::error;
 		}
+		{
+			std::lock_guard lock(mutex_);
+			queued_ = available_ = 0;
+			for (auto &job : jobs_)
+				job = {};
+		}
+		finished_ = true;
 	}
 
 	void runLoop()
@@ -372,7 +399,7 @@ private:
 					}
 				}
 				lock.lock();
-				if (modelVersion_ == activeVersion) {
+				if (!stopping_ && modelVersion_ == activeVersion) {
 					if (next == ModelState::ready) {
 						job.bgra.resize(inputPixels * 4);
 						input.resize(inputPixels * 3);
@@ -459,6 +486,7 @@ private:
 	uint64_t modelVersion_{};
 	std::atomic<uint64_t> captureEpoch_{};
 	std::atomic<ModelState> state_{ModelState::empty};
+	std::atomic<bool> finished_{true};
 	bool stopping_{};
 };
 
@@ -541,9 +569,6 @@ public:
 	void initialize(obs_data_t *settings)
 	{
 		signal_handler_connect(obs_source_get_signal_handler(source_), "enable", onEnabled, this);
-#ifndef OBS_CENSOR_TEST_BUILD
-		worker_.start();
-#endif
 		update(settings);
 	}
 
@@ -555,12 +580,16 @@ public:
 			operatingMode_ = OperatingMode::switching;
 			resetRequested_ = true;
 		}
+		if (requested == OperatingMode::manual)
+			releaseAutomaticRequested_ = true;
 #ifdef OBS_CENSOR_TEST_BUILD
 		if (obs_data_has_user_value(settings, "blur"))
 			blurIntensity_ = static_cast<int>(std::clamp(obs_data_get_int(settings, "blur"), 0ll, 100ll));
 #else
 		try {
-			if (requested == OperatingMode::manual)
+			const bool runAutomatic = requested == OperatingMode::automatic &&
+				!suspended_.load() && obs_source_enabled(source_);
+			if (!runAutomatic)
 				audio_.restore(source_);
 			else
 				audio_.update(source_, obs_data_get_string(settings, "audio_source"));
@@ -581,9 +610,9 @@ public:
 			const bool fast = obs_data_get_int(settings, "model") == 320;
 			const auto model = fast ? Model::fast : Model::detail;
 			std::string path;
-			if (requested == OperatingMode::automatic)
+			if (runAutomatic)
 				path = obs_data_get_string(settings, fast ? "model_path_320" : "model_path");
-			if (requested == OperatingMode::automatic && path.empty()) {
+			if (runAutomatic && path.empty()) {
 				char *local = obs_module_file(fast ? "models/320n.onnx" : "models/640m.onnx");
 				if (local) {
 					std::unique_ptr<char, decltype(&bfree)> file(local, bfree);
@@ -591,8 +620,11 @@ public:
 				}
 			}
 			const auto sensitivity = static_cast<int>(std::clamp(obs_data_get_int(settings, "sensitivity"), 0ll, 99ll));
-			if (worker_.configure(path.c_str(), model, sensitivity, obs_data_get_bool(settings, "hide_male_breast"),
-					      resetRequested_) || modelSettingsError_.load()) {
+			bool pending = false;
+			const bool configured = worker_.configure(path.c_str(), model, sensitivity,
+				obs_data_get_bool(settings, "hide_male_breast"), resetRequested_, pending);
+			workerRestartPending_ = pending;
+			if (configured || modelSettingsError_.load()) {
 				std::lock_guard lock(statusMutex_);
 				history_ = {};
 				changing_ = configured_;
@@ -626,7 +658,7 @@ public:
 			if (attach) {
 				registerHotkey(parent);
 #ifndef OBS_CENSOR_TEST_BUILD
-				updateAudio();
+				updateStoredSettings();
 #endif
 			} else {
 				unregisterHotkey();
@@ -639,6 +671,50 @@ public:
 	}
 
 	void invalidate() { resetRequested_ = true; }
+	void tick()
+	{
+		const auto now = os_gettime_ns();
+		auto *parent = obs_filter_get_parent(source_);
+		const bool enabled = obs_source_enabled(source_);
+		const auto lastRender = lastRenderAt_.load();
+		const bool recentRender = lastRender && now >= lastRender && now - lastRender < sessionGap;
+		const bool inUse = parent && (obs_source_showing(parent) || obs_source_active(parent) || recentRender);
+		const bool release = resourceIdle_.shouldRelease(now, enabled, inUse);
+		bool suspended = suspended_.load();
+		// Once released, an inactive source stays suspended even if enabled
+		// again off-screen. A view or an actual render will request it back.
+		if (release && !suspended) {
+			suspended_ = true;
+			suspended = true;
+			resetRequested_ = true;
+#ifndef OBS_CENSOR_TEST_BUILD
+			audio_.restore(source_);
+			worker_.stop();
+			workerRestartPending_ = false;
+#endif
+			obs_enter_graphics();
+			releaseAutomaticGraphics();
+			releaseManualTarget();
+			blur_.reset();
+			obs_leave_graphics();
+			blog(LOG_INFO, "[BlurGuard] Resources released (%s)", enabled ? "hidden" : "disabled");
+		}
+		if (!release && enabled && inUse && suspended) {
+			suspended_ = false;
+			resetRequested_ = true;
+			updateStoredSettings();
+		}
+#ifndef OBS_CENSOR_TEST_BUILD
+		else if (!suspended && workerRestartPending_.load())
+			updateStoredSettings();
+#endif
+		if (releaseAutomaticRequested_.exchange(false)) {
+			obs_enter_graphics();
+			releaseAutomaticGraphics();
+			obs_leave_graphics();
+		}
+	}
+
 	std::string status() const
 	{
 		OutputHistory state;
@@ -715,6 +791,7 @@ public:
 
 	void render()
 	{
+		lastRenderAt_ = os_gettime_ns();
 		auto *parent = obs_filter_get_parent(source_);
 		const Size output{width(), height()};
 		lastWidth_ = output.width;
@@ -724,6 +801,10 @@ public:
 			recordOutput(status, actual, {});
 			drawBlack(output);
 		};
+		if (suspended_.load()) {
+			mask("Status.Warming");
+			return;
+		}
 
 		if (!parent || !isCapture(parent) || obs_filter_get_target(source_) != parent) {
 			clearSession();
@@ -868,7 +949,7 @@ public:
 			recordOutput("Status.ZeroBlur", actual, selection.detection, false, selection.frame);
 			return;
 		}
-		const bool blurred = intensity > 0 && intensity < 100 && blur_->draw(texture, output, intensity);
+		const bool blurred = intensity > 0 && intensity < 100 && drawBlur(texture, output, intensity);
 		if (!blurred)
 			drawBlack(output);
 		recordOutput(reasonText(reason), actual, selection.detection, blurred, selection.frame);
@@ -895,12 +976,26 @@ private:
 			if (beginTarget(manualTarget_, pixels, native)) {
 				obs_source_video_render(parent);
 				gs_texrender_end(manualTarget_);
-				blurred = blur_->draw(gs_texrender_get_texture(manualTarget_), output, strength);
+				blurred = drawBlur(gs_texrender_get_texture(manualTarget_), output, strength);
 			}
 		}
 		if (!blurred)
 			drawBlack(output);
 		recordOutput("Status.Manual", native, {}, blurred);
+	}
+
+	bool drawBlur(gs_texture_t *texture, Size output, int strength)
+	{
+		if (!blur_)
+			blur_.emplace();
+		return blur_->draw(texture, output, strength);
+	}
+
+	void updateStoredSettings()
+	{
+		auto *settings = obs_source_get_settings(source_);
+		update(settings);
+		obs_data_release(settings);
 	}
 
 	void recordOutput(const char *reason, Size size, Detection hit, bool blurred = false,
@@ -976,7 +1071,7 @@ private:
 #ifndef OBS_CENSOR_TEST_BUILD
 	void updateAudio()
 	{
-		if (operatingMode_.load() != OperatingMode::automatic)
+		if (suspended_.load() || operatingMode_.load() != OperatingMode::automatic)
 			return;
 		auto *settings = obs_source_get_settings(source_);
 		audio_.update(source_, obs_data_get_string(settings, "audio_source"));
@@ -1057,6 +1152,15 @@ private:
 		releaseTargets();
 #ifndef OBS_CENSOR_TEST_BUILD
 		worker_.invalidate();
+#endif
+	}
+
+	void releaseAutomaticGraphics()
+	{
+		clearSession();
+#ifndef OBS_CENSOR_TEST_BUILD
+		context_.Reset();
+		device_ = nullptr;
 #endif
 	}
 
@@ -1230,6 +1334,10 @@ private:
 	std::atomic<bool> resetRequested_{true};
 	std::atomic<int> blurIntensity_{99};
 	std::atomic<OperatingMode> operatingMode_{OperatingMode::automatic};
+	std::atomic<bool> suspended_{false};
+	std::atomic<bool> releaseAutomaticRequested_{false};
+	std::atomic<uint64_t> lastRenderAt_{0};
+	ResourceIdle resourceIdle_;
 	gs_texrender_t *manualTarget_{};
 	std::atomic<uint32_t> timingMs_{(1000u << 16) | 2000u};
 	mutable std::mutex statusMutex_;
@@ -1253,6 +1361,7 @@ private:
 #ifndef OBS_CENSOR_TEST_BUILD
 	AudioSync audio_;
 	AnalysisWorker worker_;
+	std::atomic<bool> workerRestartPending_{false};
 	std::atomic<uint32_t> side_{inputSize};
 	ComPtr<ID3D11Texture2D> previous_;
 	FrameId previousId_{};
@@ -1383,6 +1492,7 @@ bool obs_module_load(void)
 		static_cast<Filter *>(data)->connectParent(parent, false);
 	};
 	info.hide = [](void *data) { static_cast<Filter *>(data)->invalidate(); };
+	info.video_tick = [](void *data, float) { static_cast<Filter *>(data)->tick(); };
 	info.get_width = [](void *data) { return static_cast<Filter *>(data)->width(); };
 	info.get_height = [](void *data) { return static_cast<Filter *>(data)->height(); };
 	info.video_render = [](void *data, gs_effect_t *) { static_cast<Filter *>(data)->render(); };

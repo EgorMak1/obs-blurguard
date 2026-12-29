@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(BlurGuard VERSION 0.4.3 LANGUAGES CXX)
+project(BlurGuard VERSION 0.4.4 LANGUAGES CXX)
 
 option(CENSOR_CORE_ONLY "Build the timeline checks without OBS" OFF)
 option(OBS_CENSOR_TEST_BUILD "Build the separate deterministic diagnostic module" OFF)

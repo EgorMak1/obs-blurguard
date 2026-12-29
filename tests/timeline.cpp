@@ -1,6 +1,7 @@
 #include "timeline.hpp"
 #include "identity.hpp"
 #include "blur-scale.hpp"
+#include "resource-idle.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -190,5 +191,14 @@ int main()
 		previous = next;
 	}
 	check(previous.width == 96 && previous.height == 54, "maximum blur retains the former working dimensions");
+	ResourceIdle idle;
+	constexpr auto grace = ResourceIdle::graceNs;
+	check(!idle.shouldRelease(0, true, false), "hidden source starts a grace period");
+	check(!idle.shouldRelease(grace - 1, true, false), "hidden source retains resources before ten seconds");
+	check(!idle.shouldRelease(grace, true, true), "another view cancels release");
+	check(!idle.shouldRelease(grace + 1, true, false), "a new grace period starts on the next hide");
+	check(idle.shouldRelease(2 * grace + 1, true, false), "hidden source releases at ten seconds");
+	check(!idle.shouldRelease(2 * grace + 2, true, true), "visible source can resume");
+	check(idle.shouldRelease(2 * grace + 3, false, true), "disabled filter releases without grace");
 	std::cout << "Timeline checks passed\n";
 }
