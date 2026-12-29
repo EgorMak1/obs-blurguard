@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $dist = Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'
-$lines = foreach ($name in 'BlurGuard-Setup-0.4.4-beta.1.exe','BlurGuard-0.4.4-beta.1-win64.zip') {
+$lines = foreach ($name in 'BlurGuard-Setup-0.4.5-beta.1.exe','BlurGuard-0.4.5-beta.1-win64.zip') {
     $hash = (Get-FileHash -LiteralPath (Join-Path $dist $name)).Hash.ToLowerInvariant()
     "$hash  $name"
 }

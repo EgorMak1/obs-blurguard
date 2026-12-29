@@ -5,6 +5,7 @@
 #include <graphics/vec4.h>
 #include "blur-scale.hpp"
 #include "resource-idle.hpp"
+#include "global-hotkeys.hpp"
 #include <graphics/vec2.h>
 #include <util/bmem.h>
 #include <util/platform.h>
@@ -27,6 +28,8 @@
 #include "audio-sync.hpp"
 #include "detector.hpp"
 #include "model-integrity.hpp"
+#include <obs-frontend-api.h>
+#include <util/config-file.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 
@@ -45,6 +48,53 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-censor", "en-US")
 namespace {
 
 using namespace censor;
+std::atomic<bool> globalManual{false};
+std::atomic<bool> globalPause{false};
+constexpr const char *manualHotkeyName = "BlurGuard.GlobalManual";
+constexpr const char *pauseHotkeyName = "BlurGuard.GlobalAnalysis";
+obs_hotkey_id manualHotkey = OBS_INVALID_HOTKEY_ID;
+obs_hotkey_id pauseHotkey = OBS_INVALID_HOTKEY_ID;
+
+#ifndef OBS_CENSOR_TEST_BUILD
+decltype(&obs_frontend_get_profile_config) frontendConfig{};
+decltype(&obs_frontend_remove_event_callback) removeFrontendCallback{};
+
+void loadGlobalBinding(config_t *config, obs_hotkey_id id, const char *name)
+{
+	const auto *json = config_get_string(config, "Hotkeys", name);
+	auto *data = json ? obs_data_create_from_json(json) : nullptr;
+	auto *bindings = data ? obs_data_get_array(data, "bindings") : nullptr;
+	obs_hotkey_load(id, bindings);
+	obs_data_array_release(bindings);
+	obs_data_release(data);
+}
+
+void onFrontendEvent(enum obs_frontend_event event, void *)
+{
+	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING && event != OBS_FRONTEND_EVENT_PROFILE_CHANGED)
+		return;
+	if (auto *profile = frontendConfig()) {
+		loadGlobalBinding(profile, manualHotkey, manualHotkeyName);
+		loadGlobalBinding(profile, pauseHotkey, pauseHotkeyName);
+	}
+}
+
+void connectFrontend()
+{
+	auto library = GetModuleHandleW(L"obs-frontend-api.dll");
+	if (!library)
+		return;
+	frontendConfig = reinterpret_cast<decltype(frontendConfig)>(GetProcAddress(library, "obs_frontend_get_profile_config"));
+	const auto add = reinterpret_cast<decltype(&obs_frontend_add_event_callback)>(
+		GetProcAddress(library, "obs_frontend_add_event_callback"));
+	const auto remove = reinterpret_cast<decltype(removeFrontendCallback)>(
+		GetProcAddress(library, "obs_frontend_remove_event_callback"));
+	if (frontendConfig && add && remove) {
+		add(onFrontendEvent, nullptr);
+		removeFrontendCallback = remove;
+	}
+}
+#endif
 constexpr uint32_t maxWidth = 1920;
 constexpr uint32_t maxHeight = 1080;
 constexpr uint64_t sessionGap = 250'000'000;
@@ -574,7 +624,9 @@ public:
 
 	void update(obs_data_t *settings)
 	{
-		const auto requested = obs_data_get_int(settings, "operating_mode") == 1
+		const bool paused = globalPause.load();
+		appliedGlobalPause_ = paused;
+		const auto requested = wantsManualMode(obs_data_get_int(settings, "operating_mode") == 1, paused)
 			? OperatingMode::manual : OperatingMode::automatic;
 		if (operatingMode_.load() != requested) {
 			operatingMode_ = OperatingMode::switching;
@@ -704,6 +756,9 @@ public:
 			resetRequested_ = true;
 			updateStoredSettings();
 		}
+		else if (!suspended && enabled && appliedGlobalPause_.load() != globalPause.load()) {
+			updateStoredSettings();
+		}
 #ifndef OBS_CENSOR_TEST_BUILD
 		else if (!suspended && workerRestartPending_.load())
 			updateStoredSettings();
@@ -801,7 +856,7 @@ public:
 			recordOutput(status, actual, {});
 			drawBlack(output);
 		};
-		if (suspended_.load()) {
+		if (suspended_.load() || appliedGlobalPause_.load() != globalPause.load()) {
 			mask("Status.Warming");
 			return;
 		}
@@ -821,7 +876,7 @@ public:
 		if (mode == OperatingMode::manual) {
 			clearSession();
 			actual = {obs_source_get_base_width(parent), obs_source_get_base_height(parent)};
-			if (!manual_.load() && operatingMode_.load() == OperatingMode::manual) {
+			if (!manualRequested() && operatingMode_.load() == OperatingMode::manual) {
 				releaseManualTarget();
 				obs_source_skip_video_filter(source_);
 				recordOutput("Status.ManualLive", actual, {});
@@ -914,7 +969,7 @@ public:
 				++rejected_;
 		});
 #endif
-		const auto selection = timeline_.select(tick, manual_.load());
+		const auto selection = timeline_.select(tick, manualRequested());
 #ifndef OBS_CENSOR_TEST_BUILD
 		if (selection.reason == BlockReason::unavailable || selection.reason == BlockReason::awaiting ||
 		    selection.reason == BlockReason::overloaded)
@@ -935,7 +990,7 @@ public:
 			return;
 		}
 		auto *texture = gs_texrender_get_texture(slot.target);
-		const auto reason = manual_.load() ? BlockReason::manual : selection.reason;
+		const auto reason = manualRequested() ? BlockReason::manual : selection.reason;
 		if (reason == BlockReason::clear) {
 			if (drawTexture(texture, output, true))
 				recordOutput("Status.Clear", actual, {}, false, selection.frame);
@@ -943,7 +998,7 @@ public:
 				mask("Status.Graphics");
 			return;
 		}
-		const auto intensity = blurIntensity_.load();
+		const auto intensity = reason == BlockReason::manual ? manualStrength(blurIntensity_.load()) : blurIntensity_.load();
 		if (!intensity && selection.verified && reason != BlockReason::manual &&
 		    drawTexture(texture, output, true)) {
 			recordOutput("Status.ZeroBlur", actual, selection.detection, false, selection.frame);
@@ -956,6 +1011,8 @@ public:
 	}
 
 private:
+	bool manualRequested() const { return globalManual.load() || manual_.load(); }
+
 	void releaseManualTarget()
 	{
 		if (manualTarget_) {
@@ -966,7 +1023,7 @@ private:
 
 	void renderManual(obs_source_t *parent, Size native, Size output)
 	{
-		const auto strength = blurIntensity_.load();
+		const auto strength = manualStrength(blurIntensity_.load());
 		bool blurred = false;
 		if (strength > 0 && strength < 100 && native.width && native.height &&
 		    gs_get_device_type() == GS_DEVICE_DIRECT3D_11 &&
@@ -1087,11 +1144,8 @@ private:
 		std::snprintf(name.data(), name.size(), "obs_censor.toggle.%s", obs_source_get_uuid(source_));
 		hotkey_ = obs_hotkey_register_source(parent, name.data(), obs_module_text("Hotkey"),
 			[](void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
-				auto &manual = static_cast<Filter *>(data)->manual_;
-				if (pressed) {
-					bool previous = manual.load();
-					while (!manual.compare_exchange_weak(previous, !previous)) {}
-				}
+				if (pressed)
+					toggle(static_cast<Filter *>(data)->manual_);
 			}, this);
 	}
 
@@ -1334,6 +1388,7 @@ private:
 	std::atomic<bool> resetRequested_{true};
 	std::atomic<int> blurIntensity_{99};
 	std::atomic<OperatingMode> operatingMode_{OperatingMode::automatic};
+	std::atomic<bool> appliedGlobalPause_{false};
 	std::atomic<bool> suspended_{false};
 	std::atomic<bool> releaseAutomaticRequested_{false};
 	std::atomic<uint64_t> lastRenderAt_{0};
@@ -1456,6 +1511,19 @@ obs_properties_t *properties(void *data)
 
 bool obs_module_load(void)
 {
+	globalManual = false;
+	globalPause = false;
+	const auto callback = [](void *state, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+		if (pressed)
+			toggle(*static_cast<std::atomic<bool> *>(state));
+	};
+	manualHotkey = obs_hotkey_register_frontend(manualHotkeyName, obs_module_text("Hotkey.GlobalManual"), callback,
+						   &globalManual);
+	pauseHotkey = obs_hotkey_register_frontend(pauseHotkeyName, obs_module_text("Hotkey.GlobalAnalysis"), callback,
+						  &globalPause);
+#ifndef OBS_CENSOR_TEST_BUILD
+	connectFrontend();
+#endif
 	obs_source_info info{};
 #ifdef OBS_CENSOR_TEST_BUILD
 	info.id = "obs_censor_test_filter";
@@ -1498,4 +1566,16 @@ bool obs_module_load(void)
 	info.video_render = [](void *data, gs_effect_t *) { static_cast<Filter *>(data)->render(); };
 	obs_register_source(&info);
 	return true;
+}
+
+void obs_module_unload(void)
+{
+#ifndef OBS_CENSOR_TEST_BUILD
+	if (removeFrontendCallback)
+		removeFrontendCallback(onFrontendEvent, nullptr);
+#endif
+	if (manualHotkey != OBS_INVALID_HOTKEY_ID)
+		obs_hotkey_unregister(manualHotkey);
+	if (pauseHotkey != OBS_INVALID_HOTKEY_ID)
+		obs_hotkey_unregister(pauseHotkey);
 }

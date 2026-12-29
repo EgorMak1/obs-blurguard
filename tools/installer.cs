@@ -12,13 +12,13 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Установщик BlurGuard")]
 [assembly: AssemblyProduct("BlurGuard")]
-[assembly: AssemblyVersion("0.4.4.0")]
-[assembly: AssemblyFileVersion("0.4.4.0")]
+[assembly: AssemblyVersion("0.4.5.0")]
+[assembly: AssemblyFileVersion("0.4.5.0")]
 
 internal static class Installer
 {
     private const string Plugin = "obs-censor";
-    private const string Title = "BlurGuard 0.4.4-beta.1";
+    private const string Title = "BlurGuard 0.4.5-beta.1";
     private const string FastHash = "C15D8273ADAD2D0A92F014CC69AB2D6C311A06777A55545F2C4EB46F51911F0F";
     private const string DetailHash = "04FE3D77980780C1F8297DC6D7F942FD5B3ABE6942A188F742A85241E4F634EB";
     private const string DetailUrl = "https://huggingface.co/datasets/drspacelove/onnx/resolve/1072a5ed37c5bc8cd8f7c8a48cbae67376774e80/640m.onnx";
@@ -271,13 +271,13 @@ internal static class Installer
         var storage = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                                    "BlurGuard", Path.GetFileName(keyName));
         Directory.CreateDirectory(storage);
-        string program = Path.Combine(storage, "BlurGuard-Setup-0.4.4-beta.1.exe");
+        string program = Path.Combine(storage, "BlurGuard-Setup-0.4.5-beta.1.exe");
         string running = Assembly.GetExecutingAssembly().Location;
         if (!String.Equals(running, program, StringComparison.OrdinalIgnoreCase))
             File.Copy(running, program, true);
         using (var key = Registry.CurrentUser.CreateSubKey(keyName)) {
             key.SetValue("DisplayName", "BlurGuard");
-            key.SetValue("DisplayVersion", "0.4.4-beta.1");
+            key.SetValue("DisplayVersion", "0.4.5-beta.1");
             key.SetValue("Publisher", "BlurGuard");
             key.SetValue("InstallLocation", destination);
             key.SetValue("UninstallString", "\"" + program + "\" --uninstall \"" + Path.GetFullPath(root).TrimEnd('\\') +

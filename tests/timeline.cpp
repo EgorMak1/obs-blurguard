@@ -2,6 +2,7 @@
 #include "identity.hpp"
 #include "blur-scale.hpp"
 #include "resource-idle.hpp"
+#include "global-hotkeys.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -200,5 +201,10 @@ int main()
 	check(idle.shouldRelease(2 * grace + 1, true, false), "hidden source releases at ten seconds");
 	check(!idle.shouldRelease(2 * grace + 2, true, true), "visible source can resume");
 	check(idle.shouldRelease(2 * grace + 3, false, true), "disabled filter releases without grace");
+	check(wantsManualMode(false, true) && wantsManualMode(true, true), "global pause applies to all filters");
+	check(!wantsManualMode(false, false) && wantsManualMode(true, false),
+	      "resuming respects each saved mode");
+	check(manualStrength(0) == 50 && manualStrength(25) == 25 && manualStrength(100) == 100,
+	      "manual coverage uses fifty at zero and respects other strengths");
 	std::cout << "Timeline checks passed\n";
 }

@@ -266,6 +266,27 @@ obs_hotkey_id findHotkey()
 	return found;
 }
 
+bool pressFrontendHotkey(const char *name, obs_key_t key)
+{
+	struct Lookup { const char *name; obs_hotkey_id id; unsigned count; };
+	Lookup lookup{name, OBS_INVALID_HOTKEY_ID, 0};
+	obs_enum_hotkeys([](void *data, obs_hotkey_id id, obs_hotkey_t *hotkey) {
+		auto &found = *static_cast<Lookup *>(data);
+		if (std::strcmp(obs_hotkey_get_name(hotkey), found.name) == 0) {
+			++found.count;
+			found.id = id;
+		}
+		return true;
+	}, &lookup);
+	if (lookup.count != 1)
+		return false;
+	obs_key_combination_t shortcut{0, key};
+	obs_hotkey_load_bindings(lookup.id, &shortcut, 1);
+	obs_hotkey_inject_event(shortcut, true);
+	obs_hotkey_inject_event(shortcut, false);
+	return true;
+}
+
 bool run(const char *modulePath, const char *dataPath, bool fallback, bool monitor, bool blackout, bool independent)
 {
 	obs_video_info video{};
@@ -318,8 +339,12 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 	auto *filterSettings = obs_data_create();
 	if (blackout || independent)
 		obs_data_set_int(filterSettings, "blur", 100);
-	if (independent)
-		obs_data_set_int(filterSettings, "operating_mode", 1);
+	if (independent && !pressFrontendHotkey("BlurGuard.GlobalAnalysis", OBS_KEY_F11)) {
+		obs_data_release(filterSettings);
+		obs_source_release(pattern);
+		obs_source_release(underlay);
+		return false;
+	}
 	auto *filter = obs_source_create_private("obs_censor_test_filter", "Diagnostic filter", filterSettings);
 	obs_data_release(filterSettings);
 	auto *scene = obs_scene_create("OBS Censor pixel audit");
@@ -345,18 +370,20 @@ bool run(const char *modulePath, const char *dataPath, bool fallback, bool monit
 	if (audited && hotkey != OBS_INVALID_HOTKEY_ID) {
 		obs_key_combination_t shortcut{0, OBS_KEY_F12};
 		obs_hotkey_load_bindings(hotkey, &shortcut, 1);
-		obs_hotkey_inject_event(shortcut, true);
-		obs_hotkey_inject_event(shortcut, false);
+		if (independent) {
+			if (!pressFrontendHotkey("BlurGuard.GlobalManual", OBS_KEY_F10))
+				++test.errors;
+		} else {
+			obs_hotkey_inject_event(shortcut, true);
+			obs_hotkey_inject_event(shortcut, false);
+		}
 		test.manualStart = os_gettime_ns() + 120'000'000;
 		const bool closed = waitFor(test.manualBlack, 12, std::chrono::seconds(3));
 		if (independent) {
 			test.resumeFrom = obs_get_video_frame_time();
-			obs_hotkey_inject_event(shortcut, true);
-			obs_hotkey_inject_event(shortcut, false);
-			auto *updated = obs_data_create();
-			obs_data_set_int(updated, "operating_mode", 0);
-			obs_source_update(filter, updated);
-			obs_data_release(updated);
+			if (!pressFrontendHotkey("BlurGuard.GlobalAnalysis", OBS_KEY_F11) ||
+			    !pressFrontendHotkey("BlurGuard.GlobalManual", OBS_KEY_F10))
+				++test.errors;
 			manualVerified = closed && waitFor(test.resumed, 8, std::chrono::seconds(5));
 		} else {
 		// Release between renders. A tick's timestamp can precede its actual draw.

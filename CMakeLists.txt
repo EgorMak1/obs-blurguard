@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(BlurGuard VERSION 0.4.4 LANGUAGES CXX)
+project(BlurGuard VERSION 0.4.5 LANGUAGES CXX)
 
 option(CENSOR_CORE_ONLY "Build the timeline checks without OBS" OFF)
 option(OBS_CENSOR_TEST_BUILD "Build the separate deterministic diagnostic module" OFF)
@@ -49,6 +49,7 @@ string(TIMESTAMP CURRENT_YEAR "%Y")
 configure_file(cmake/windows/resources/resource.rc.in "${module}.rc")
 add_library(${module} MODULE src/plugin.cpp "${CMAKE_CURRENT_BINARY_DIR}/${module}.rc")
 target_link_libraries(${module} PRIVATE OBS::libobs d3d11 dxgi)
+target_include_directories(${module} PRIVATE "${censor_obs_source}/frontend/api")
 censor_compile(${module})
 
 if(OBS_CENSOR_TEST_BUILD)
