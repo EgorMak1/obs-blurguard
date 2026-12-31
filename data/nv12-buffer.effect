@@ -1,0 +1,77 @@
+uniform float4x4 ViewProj;
+uniform texture2d original;
+uniform texture2d luma_plane;
+uniform texture2d chroma_plane;
+
+sampler_state pixel_sample {
+	Filter = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state chroma_sample {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct Vertex {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+Vertex transform(Vertex v)
+{
+	v.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+	return v;
+}
+
+// Work in the non-linear RGB values of the SDR capture. Use BT.709
+// coefficients and limited range for both directions of this private buffer.
+float4 luma(Vertex v) : TARGET
+{
+	float3 rgb = original.Sample(pixel_sample, v.uv).rgb;
+	float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+	return float4((16.0 + 219.0 * y) / 255.0, 0.0, 0.0, 1.0);
+}
+
+float4 chroma(Vertex v) : TARGET
+{
+	// A sample at the centre of each 2x2 luma block averages its four pixels.
+	float3 rgb = original.Sample(chroma_sample, v.uv).rgb;
+	float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+	float2 uv = float2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+	uv = (128.0 + 224.0 * uv) / 255.0;
+	return float4(uv, 0.0, 1.0);
+}
+
+float4 restore_rgb(Vertex v) : TARGET
+{
+	float y = (luma_plane.Sample(pixel_sample, v.uv).r * 255.0 - 16.0) / 219.0;
+	float2 uv = (chroma_plane.Sample(chroma_sample, v.uv).rg * 255.0 - 128.0) / 224.0;
+	return float4(saturate(y + float3(1.5748 * uv.y, -0.187324 * uv.x - 0.468124 * uv.y, 1.8556 * uv.x)), 1.0);
+}
+
+technique Luma
+{
+	pass {
+		vertex_shader = transform(v);
+		pixel_shader = luma(v);
+	}
+}
+
+technique Chroma
+{
+	pass {
+		vertex_shader = transform(v);
+		pixel_shader = chroma(v);
+	}
+}
+
+technique Restore
+{
+	pass {
+		vertex_shader = transform(v);
+		pixel_shader = restore_rgb(v);
+	}
+}

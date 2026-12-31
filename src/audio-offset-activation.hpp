@@ -12,10 +12,11 @@ namespace censor {
 class AudioOffsetActivation {
 public:
 	static constexpr int64_t delay = 2'000'000'000;
-	static constexpr int64_t stagingOffset = delay - 1'000'000;
+	static constexpr int64_t step = 1'000'000;
 
-	void attach(obs_source_t *source)
+	void attach(obs_source_t *source, int64_t target = delay)
 	{
+		target_ = target;
 		obs_source_add_audio_capture_callback(source, onAudio, this);
 		rearm(source);
 	}
@@ -29,7 +30,7 @@ public:
 private:
 	void rearm(obs_source_t *source)
 	{
-		obs_source_set_sync_offset(source, stagingOffset);
+		obs_source_set_sync_offset(source, target_ - step);
 		// One callback may already be in flight when the staging value is set.
 		packets_ = 2;
 	}
@@ -40,11 +41,12 @@ private:
 		auto pending = self.packets_.load();
 		if (!pending || !self.packets_.compare_exchange_strong(pending, pending - 1))
 			return;
-		if (pending == 1 && obs_source_get_sync_offset(source) == stagingOffset)
-			obs_source_set_sync_offset(source, delay);
+		if (pending == 1 && obs_source_get_sync_offset(source) == self.target_ - step)
+			obs_source_set_sync_offset(source, self.target_);
 	}
 
 	std::atomic<unsigned> packets_{};
+	int64_t target_{delay};
 };
 
 } // namespace censor

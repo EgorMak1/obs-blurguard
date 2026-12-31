@@ -3,6 +3,9 @@
 #endif
 #include <obs-module.h>
 #include <graphics/vec4.h>
+#include "blur-scale.hpp"
+#include "resource-idle.hpp"
+#include "global-hotkeys.hpp"
 #include <graphics/vec2.h>
 #include <util/bmem.h>
 #include <util/platform.h>
@@ -24,13 +27,22 @@
 #ifndef OBS_CENSOR_TEST_BUILD
 #include "audio-sync.hpp"
 #include "detector.hpp"
+#include "diagnostics.hpp"
 #include "model-integrity.hpp"
+#include "filter-defaults.hpp"
+#include "status-dock.hpp"
+#include <obs-frontend-api.h>
+#include <util/config-file.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 
 #include <condition_variable>
 #include <thread>
 #include <vector>
+#endif
+
+#ifdef BG_NV12_BUFFER
+#include "nv12-buffer.hpp"
 #endif
 
 OBS_DECLARE_MODULE()
@@ -43,9 +55,187 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-censor", "en-US")
 namespace {
 
 using namespace censor;
+std::atomic<bool> globalManual{false};
+std::atomic<bool> globalPause{false};
+constexpr const char *filterId = "obs_censor_filter";
+constexpr const char *manualHotkeyName = "BlurGuard.GlobalManual";
+constexpr const char *pauseHotkeyName = "BlurGuard.GlobalAnalysis";
+obs_hotkey_id manualHotkey = OBS_INVALID_HOTKEY_ID;
+obs_hotkey_id pauseHotkey = OBS_INVALID_HOTKEY_ID;
+
+#ifndef OBS_CENSOR_TEST_BUILD
+Diagnostics diagnostics;
+decltype(&obs_frontend_get_profile_config) frontendConfig{};
+decltype(&obs_frontend_remove_event_callback) removeFrontendCallback{};
+decltype(&obs_frontend_get_main_window_handle) frontendWindow{};
+std::mutex legacyBindingMutex;
+obs_data_array_t *legacyBinding{};
+bool profileReady{};
+obs_output_t *hotkeyGroup{};
+thread_local bool loadingBindings{};
+
+void saveBinding(config_t *config, const char *name, obs_data_array_t *bindings)
+{
+	auto *data = obs_data_create();
+	obs_data_set_array(data, "bindings", bindings);
+	config_set_string(config, "Hotkeys", name, obs_data_get_json(data));
+	if (config_save_safe(config, "tmp", nullptr) != CONFIG_SUCCESS)
+		blog(LOG_WARNING, "[BlurGuard] Could not save shortcut %s", name);
+	obs_data_release(data);
+}
+
+void onBindingChanged(void *, calldata_t *event)
+{
+	if (loadingBindings)
+		return;
+	auto *hotkey = static_cast<obs_hotkey_t *>(calldata_ptr(event, "key"));
+	if (!hotkey)
+		return;
+	const auto id = obs_hotkey_get_id(hotkey);
+	if (id != manualHotkey && id != pauseHotkey)
+		return;
+	if (auto *profile = frontendConfig()) {
+		auto *bindings = obs_hotkey_save(id);
+		saveBinding(profile, obs_hotkey_get_name(hotkey), bindings);
+		obs_data_array_release(bindings);
+	}
+}
+
+void migrateLegacyBinding(config_t *config)
+{
+	if (!legacyBinding || !config)
+		return;
+	// A binding explicitly set in the current profile takes precedence.
+	if (!config_has_user_value(config, "Hotkeys", manualHotkeyName)) {
+		saveBinding(config, manualHotkeyName, legacyBinding);
+		loadingBindings = true;
+		obs_hotkey_load(manualHotkey, legacyBinding);
+		loadingBindings = false;
+	}
+	obs_data_array_release(legacyBinding);
+	legacyBinding = nullptr;
+}
+
+void setDialogText(HWND dialog, int id, const char *key)
+{
+	const auto *text = obs_module_text(key);
+	const int length = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+	if (length <= 0)
+		return;
+	std::wstring wide(length, L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, text, -1, wide.data(), length);
+	if (id)
+		SetDlgItemTextW(dialog, id, wide.c_str());
+	else
+		SetWindowTextW(dialog, wide.c_str());
+}
+
+INT_PTR CALLBACK controlsDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM)
+{
+	switch (message) {
+	case WM_INITDIALOG:
+		setDialogText(dialog, 0, "Controls.Title");
+		setDialogText(dialog, 101, "Controls.Manual");
+		setDialogText(dialog, 102, "Controls.Pause");
+		setDialogText(dialog, 103, "Controls.Help");
+		setDialogText(dialog, IDCANCEL, "Controls.Close");
+		CheckDlgButton(dialog, 101, globalManual.load() ? BST_CHECKED : BST_UNCHECKED);
+		CheckDlgButton(dialog, 102, globalPause.load() ? BST_CHECKED : BST_UNCHECKED);
+		return TRUE;
+	case WM_COMMAND:
+		switch (LOWORD(wParam)) {
+		case 101: globalManual = IsDlgButtonChecked(dialog, 101) == BST_CHECKED; return TRUE;
+		case 102: globalPause = IsDlgButtonChecked(dialog, 102) == BST_CHECKED; return TRUE;
+		case IDCANCEL: EndDialog(dialog, 0); return TRUE;
+		}
+		break;
+	case WM_CLOSE:
+		EndDialog(dialog, 0);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+void showControls(void *)
+{
+	HMODULE module{};
+	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			       reinterpret_cast<LPCWSTR>(&controlsDialog), &module))
+		DialogBoxParamW(module, MAKEINTRESOURCEW(201), frontendWindow ? static_cast<HWND>(frontendWindow()) : nullptr,
+				controlsDialog, 0);
+}
+
+void loadGlobalBinding(config_t *config, obs_hotkey_id id, const char *name)
+{
+	const auto *json = config_get_string(config, "Hotkeys", name);
+	auto *data = json ? obs_data_create_from_json(json) : nullptr;
+	auto *bindings = data ? obs_data_get_array(data, "bindings") : nullptr;
+	obs_hotkey_load(id, bindings);
+	obs_data_array_release(bindings);
+	obs_data_release(data);
+}
+
+void onFrontendEvent(enum obs_frontend_event event, void *)
+{
+	if (event == OBS_FRONTEND_EVENT_EXIT) {
+		destroyStatusDock();
+		return;
+	}
+	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING && event != OBS_FRONTEND_EVENT_PROFILE_CHANGED)
+		return;
+	if (auto *profile = frontendConfig()) {
+		std::lock_guard lock(legacyBindingMutex);
+		profileReady = true;
+		loadingBindings = true;
+		loadGlobalBinding(profile, manualHotkey, manualHotkeyName);
+		loadGlobalBinding(profile, pauseHotkey, pauseHotkeyName);
+		loadingBindings = false;
+		migrateLegacyBinding(profile);
+	}
+}
+
+void createHotkeyGroup()
+{
+	// OBS groups output-owned shortcuts by name. This owner has no media and cannot start.
+	obs_output_info info{};
+	info.id = "blurguard_hotkeys";
+	info.get_name = [](void *) { return "BlurGuard"; };
+	info.create = [](obs_data_t *, obs_output_t *output) -> void * { return output; };
+	info.destroy = [](void *) {};
+	info.start = [](void *) { return false; };
+	info.stop = [](void *, uint64_t) {};
+	obs_register_output(&info);
+	hotkeyGroup = obs_output_create(info.id, "BlurGuard", nullptr, nullptr);
+}
+
+void connectFrontend(HMODULE library)
+{
+	if (!library)
+		return;
+	frontendConfig = reinterpret_cast<decltype(frontendConfig)>(GetProcAddress(library, "obs_frontend_get_profile_config"));
+	frontendWindow = reinterpret_cast<decltype(frontendWindow)>(GetProcAddress(library, "obs_frontend_get_main_window_handle"));
+	const auto menu = reinterpret_cast<decltype(&obs_frontend_add_tools_menu_item)>(
+		GetProcAddress(library, "obs_frontend_add_tools_menu_item"));
+	const auto add = reinterpret_cast<decltype(&obs_frontend_add_event_callback)>(
+		GetProcAddress(library, "obs_frontend_add_event_callback"));
+	const auto remove = reinterpret_cast<decltype(removeFrontendCallback)>(
+		GetProcAddress(library, "obs_frontend_remove_event_callback"));
+	if (frontendConfig && add && remove) {
+		add(onFrontendEvent, nullptr);
+		removeFrontendCallback = remove;
+		if (hotkeyGroup)
+			signal_handler_connect(obs_get_signal_handler(), "hotkey_bindings_changed", onBindingChanged, nullptr);
+	}
+	if (menu)
+		menu(obs_module_text("Controls.Title"), showControls, nullptr);
+}
+#endif
 constexpr uint32_t maxWidth = 1920;
 constexpr uint32_t maxHeight = 1080;
 constexpr uint64_t sessionGap = 250'000'000;
+#ifndef OBS_CENSOR_TEST_BUILD
+constexpr long long settingsVersion = 1;
+#endif
 
 struct Size {
 	uint32_t width{};
@@ -130,21 +320,27 @@ public:
 		gs_effect_destroy(effect_);
 	}
 
+	bool available()
+	{
+		return load() && gs_effect_get_technique(effect_, "Downsample") &&
+			gs_effect_get_technique(effect_, "Gaussian");
+	}
+
 	bool draw(gs_texture_t *texture, Size output, int intensity)
 	{
 		if (!texture || !load())
 			return false;
-		// Fixed normalized resolution and sigma (6% of each dimension).
-		constexpr Size reduced{96, 54};
-		const float step = 0.03f * float(intensity) / 100.0f;
+		const Size source{gs_texture_get_width(texture), gs_texture_get_height(texture)};
+		const auto plan = censor::blurScale(source.width, source.height, intensity);
+		const Size work{plan.width, plan.height};
 		gs_blend_state_push();
 		gs_enable_blending(false);
-		const bool ok = renderPass(targets_[0], reduced, texture, "Downsample",
-					   0.25f / reduced.width, 0.25f / reduced.height) &&
-			renderPass(targets_[1], reduced, gs_texrender_get_texture(targets_[0]),
-				   "Gaussian", step, 0.0f) &&
-			renderPass(targets_[0], reduced, gs_texrender_get_texture(targets_[1]),
-				   "Gaussian", 0.0f, step) &&
+		const bool sized = source == work || renderPass(targets_[0], work, texture, "Downsample",
+								0.25f / work.width, 0.25f / work.height);
+		const bool ok = sized &&
+			renderPass(targets_[1], work, source == work ? texture : gs_texrender_get_texture(targets_[0]),
+				   "Gaussian", plan.step, 0.0f) &&
+			renderPass(targets_[0], work, gs_texrender_get_texture(targets_[1]), "Gaussian", 0.0f, plan.step) &&
 			drawTexture(gs_texrender_get_texture(targets_[0]), output, true);
 		gs_blend_state_pop();
 		return ok;
@@ -211,6 +407,18 @@ private:
 
 using Microsoft::WRL::ComPtr;
 using Model = Detector::Model;
+
+std::string selectedModelPath(obs_data_t *settings, bool fast)
+{
+	std::string path = obs_data_get_string(settings, fast ? "model_path_320" : "model_path");
+	if (path.empty()) {
+		std::unique_ptr<char, decltype(&bfree)> installed(
+			obs_module_file(fast ? "models/320n.onnx" : "models/640m.onnx"), bfree);
+		if (installed)
+			path = installed.get();
+	}
+	return path;
+}
 constexpr uint32_t inputSize = Detector::side(Model::detail);
 constexpr size_t inputPixels = size_t(inputSize) * inputSize;
 constexpr size_t analysisCapacity = 8;
@@ -236,35 +444,55 @@ struct Answer {
 
 class AnalysisWorker {
 public:
+	explicit AnalysisWorker(std::uint64_t source) : source_(source) {}
+
 	~AnalysisWorker()
 	{
-		{
-			std::lock_guard lock(mutex_);
-			stopping_ = true;
-		}
-		wake_.notify_one();
+		stop();
 		if (thread_.joinable())
 			thread_.join();
 	}
 
-	void start()
+	// A running inference is allowed to finish. Reaping never waits for it.
+	void stop()
 	{
-		try {
-			for (auto &job : jobs_)
-				job.bgra.resize(inputPixels * 4);
-			thread_ = std::thread([this] { run(); });
-		} catch (const std::exception &error) {
-			blog(LOG_ERROR, "[BlurGuard] Analysis worker failed to start: %s", error.what());
-			state_ = ModelState::error;
-		}
+		std::lock_guard lock(mutex_);
+		stopping_ = true;
+		++captureEpoch_;
+		queued_ = available_ = 0;
+		queueDepth_ = 0;
+		state_ = ModelState::empty;
+		wake_.notify_one();
 	}
 
 	bool configure(const char *path, Model model, int sensitivity, bool hideMaleBreast,
-		       std::atomic<bool> &resetRequested)
+		       std::atomic<bool> &resetRequested, bool &restartPending)
 	{
-		std::lock_guard lock(mutex_);
-		if (!thread_.joinable())
+		restartPending = false;
+		if (!*path) {
+			stop();
 			return false;
+		}
+		std::lock_guard lock(mutex_);
+		if (thread_.joinable() && finished_.load())
+			thread_.join();
+		if (thread_.joinable() && stopping_) {
+			restartPending = true;
+			return false;
+		}
+		if (!thread_.joinable()) {
+			stopping_ = false;
+			finished_ = false;
+			path_.clear();
+			modelVersion_ = 0;
+			try {
+				thread_ = std::thread([this] { run(); });
+			} catch (const std::exception &error) {
+				blog(LOG_ERROR, "[BlurGuard] Analysis worker failed to start: %s", error.what());
+				state_ = ModelState::error;
+				return false;
+			}
+		}
 		const bool modelChanged = path_ != path || model_ != model;
 		if (!modelChanged && sensitivity_ == sensitivity && hideMaleBreast_ == hideMaleBreast)
 			return false;
@@ -273,6 +501,7 @@ public:
 		hideMaleBreast_ = hideMaleBreast;
 		++captureEpoch_;
 		queued_ = available_ = 0;
+		queueDepth_ = 0;
 		if (!modelChanged)
 			return true;
 		path_ = path;
@@ -286,6 +515,14 @@ public:
 
 	void invalidate() { ++captureEpoch_; }
 	ModelState state() const { return state_; }
+
+	std::pair<ModelState, Detector::GraphAssignment> checkState()
+	{
+		std::lock_guard lock(mutex_);
+		const auto state = state_.load();
+		return {state, state == ModelState::ready ? graph_ : Detector::GraphAssignment{}};
+	}
+	std::size_t queueDepth() const { return queueDepth_.load(std::memory_order_relaxed); }
 
 	bool submit(Frame frame, Size active, const uint8_t *data, size_t pitch, bool duplicate)
 	{
@@ -305,6 +542,7 @@ public:
 		for (size_t y = 0; y < active.height; ++y)
 			std::memcpy(job.bgra.data() + y * inputSize * 4, data + y * pitch, active.width * 4);
 		++queued_;
+		queueDepth_.store(queued_, std::memory_order_relaxed);
 		lock.unlock();
 		wake_.notify_one();
 		return true;
@@ -321,61 +559,109 @@ public:
 	}
 
 private:
+	void publish(DiagnosticKind kind, Frame frame = {}, std::uint64_t value = 0, std::uint64_t detail = 0) const
+	{
+		diagnostics.push({os_gettime_ns(), source_, kind, frame, value, detail});
+	}
+
 	void run() noexcept
 	{
 		try {
 			runLoop();
 		} catch (const std::exception &error) {
 			blog(LOG_ERROR, "[BlurGuard] Analysis worker stopped: %s", error.what());
+			publish(DiagnosticKind::error);
 			state_ = ModelState::error;
 		}
+		{
+			std::lock_guard lock(mutex_);
+			queued_ = available_ = 0;
+			queueDepth_ = 0;
+			for (auto &job : jobs_)
+				job = {};
+		}
+		finished_ = true;
 	}
 
 	void runLoop()
 	{
 		Job job;
-		job.bgra.resize(inputPixels * 4);
-		std::vector<float> input(inputPixels * 3);
+		std::vector<float> input;
 		std::unique_ptr<Detector> detector;
 		uint64_t activeVersion = 0;
 		Model model = Model::detail;
 		FrameId previous{};
 		Decision cached = Decision::pending;
 		Detection cachedHit{};
+		Frame lastDetected{};
+		const auto endDetection = [&](Frame frame = {}) {
+			if (lastDetected.id.sequence)
+				publish(DiagnosticKind::detectionEnd, frame.id.sequence ? frame : lastDetected);
+			lastDetected = {};
+		};
 		for (;;) {
 			std::unique_lock lock(mutex_);
 			wake_.wait(lock, [&] { return stopping_ || modelVersion_ != activeVersion || queued_; });
-			if (stopping_)
+			if (stopping_) {
+				lock.unlock();
+				endDetection();
+				if (detector) {
+					detector.reset();
+					publish(DiagnosticKind::modelUnloaded, {}, Detector::side(model));
+				}
 				return;
+			}
 			if (modelVersion_ != activeVersion) {
 				activeVersion = modelVersion_;
 				const auto path = path_;
+				const auto previousModel = model;
 				model = model_;
 				previous = {};
 				cached = Decision::pending;
 				cachedHit = {};
 				const char *name = model == Model::fast ? "320n" : "640m";
 				lock.unlock();
-				detector.reset();
+				endDetection();
+				if (detector) {
+					detector.reset();
+					publish(DiagnosticKind::modelUnloaded, {}, Detector::side(previousModel));
+				}
 				ModelState next = ModelState::empty;
+				Detector::GraphAssignment graph;
 				if (!path.empty()) {
+					publish(DiagnosticKind::modelLoading, {}, Detector::side(model));
 					try {
 						const std::u8string utf8(path.begin(), path.end());
 						const std::filesystem::path weights(utf8);
 						verifyModel(weights, model == Model::fast);
 						detector = std::make_unique<Detector>(weights, model);
-						const auto graph = detector->graphAssignment();
+						graph = detector->graphAssignment();
 						blog(LOG_INFO, "[BlurGuard] %s loaded, DirectML nodes: %zu, other nodes: %zu", name,
 						     graph.directmlNodes, graph.otherNodes);
 						next = ModelState::ready;
+						publish(DiagnosticKind::modelLoaded, {}, Detector::side(model));
 					} catch (const std::exception &error) {
 						blog(LOG_ERROR, "[BlurGuard] %s could not load: %s", name, error.what());
 						next = ModelState::error;
+						publish(DiagnosticKind::error, {}, Detector::side(model));
 					}
 				}
 				lock.lock();
-				if (modelVersion_ == activeVersion)
+				if (!stopping_ && modelVersion_ == activeVersion) {
+					if (next == ModelState::ready) {
+						job.bgra.resize(inputPixels * 4);
+						input.resize(inputPixels * 3);
+						for (auto &slot : jobs_)
+							slot.bgra.resize(inputPixels * 4);
+					} else {
+						job = {};
+						std::vector<float>().swap(input);
+						for (auto &slot : jobs_)
+							slot = {};
+					}
+					graph_ = graph;
 					state_ = next;
+				}
 				continue;
 			}
 
@@ -384,6 +670,7 @@ private:
 			const bool hideMaleBreast = hideMaleBreast_;
 			jobStart_ = (jobStart_ + 1) % jobs_.size();
 			--queued_;
+			queueDepth_.store(queued_, std::memory_order_relaxed);
 			lock.unlock();
 			if (!detector || job.captureEpoch != captureEpoch_.load())
 				continue;
@@ -398,13 +685,32 @@ private:
 					decision = cached;
 				} else {
 					cachedHit = {};
-					if (prepareInput(job, input, Detector::side(model)))
+					const bool prepared = prepareInput(job, input, Detector::side(model));
+					const auto inferenceStart = os_gettime_ns();
+					publish(DiagnosticKind::prepare, job.frame, inferenceStart - began);
+					if (prepared) {
 						decision = detector->classify(input.data(), &cachedHit, threshold, hideMaleBreast);
+						publish(DiagnosticKind::analysisTime, job.frame, os_gettime_ns() - inferenceStart);
+					}
 				}
 			} catch (const std::exception &error) {
 				blog(LOG_WARNING, "[BlurGuard] Inference failed: %s", error.what());
 			}
 			const auto ended = os_gettime_ns();
+			if (ended >= job.frame.timestamp)
+				publish(DiagnosticKind::waiting, job.frame, ended - job.frame.timestamp);
+			publish(DiagnosticKind::result, job.frame, static_cast<unsigned>(decision), reuse);
+			if (lastDetected.id.sequence && lastDetected.id.session != id.session)
+				endDetection();
+			if (decision == Decision::blocked) {
+				if (!lastDetected.id.sequence)
+					publish(DiagnosticKind::detectionBegin, job.frame);
+				lastDetected = job.frame;
+			} else {
+				endDetection(job.frame);
+			}
+			if (decision == Decision::failed)
+				publish(DiagnosticKind::error, job.frame);
 			previous = id;
 			cached = decision;
 			lock.lock();
@@ -435,6 +741,8 @@ private:
 	}
 
 	std::mutex mutex_;
+	const std::uint64_t source_;
+	std::atomic<std::size_t> queueDepth_{};
 	std::condition_variable wake_;
 	std::thread thread_;
 	std::array<Job, analysisCapacity> jobs_;
@@ -449,6 +757,8 @@ private:
 	uint64_t modelVersion_{};
 	std::atomic<uint64_t> captureEpoch_{};
 	std::atomic<ModelState> state_{ModelState::empty};
+	Detector::GraphAssignment graph_{};
+	std::atomic<bool> finished_{true};
 	bool stopping_{};
 };
 
@@ -463,6 +773,12 @@ struct Readback {
 
 struct TextureSlot {
 	gs_texrender_t *target{};
+#ifdef BG_NV12_BUFFER
+	Nv12Frame nv12;
+	bool available() const { return target || nv12; }
+#else
+	bool available() const { return target != nullptr; }
+#endif
 	FrameId id{};
 };
 
@@ -497,6 +813,7 @@ struct OutputHistory {
 	uint64_t partialLead{};
 	bool blurred{};
 	bool lastBlurred{};
+	bool delayedFrame{};
 };
 
 std::string clockText(std::time_t timestamp)
@@ -509,6 +826,8 @@ std::string clockText(std::time_t timestamp)
 	return buf;
 }
 
+enum class OperatingMode { automatic, manual, switching };
+
 class Filter {
 public:
 	explicit Filter(obs_source_t *source) : source_(source) {}
@@ -517,10 +836,15 @@ public:
 		signal_handler_disconnect(obs_source_get_signal_handler(source_), "enable", onEnabled, this);
 #ifndef OBS_CENSOR_TEST_BUILD
 		audio_.restore(source_);
+		diagnostics.releaseSource(diagnosticSource_);
 #endif
 		unregisterHotkey();
 		obs_enter_graphics();
 		releaseTargets();
+#ifdef BG_NV12_BUFFER
+		nv12Buffer_.reset();
+#endif
+		gs_texrender_destroy(manualTarget_);
 		blur_.reset();
 		obs_leave_graphics();
 	}
@@ -528,19 +852,197 @@ public:
 	void initialize(obs_data_t *settings)
 	{
 		signal_handler_connect(obs_source_get_signal_handler(source_), "enable", onEnabled, this);
-#ifndef OBS_CENSOR_TEST_BUILD
-		worker_.start();
-#endif
 		update(settings);
 	}
 
+#ifndef OBS_CENSOR_TEST_BUILD
+	ProtectionStatus dockStatus(bool active) const
+	{
+		std::lock_guard lock(statusMutex_);
+		const auto now = os_gettime_ns();
+		const auto rendered = lastRenderAt_.load();
+		const bool recent = rendered && now >= rendered && now - rendered < 1'000'000'000;
+		const bool transitioning = operatingMode_.load() == OperatingMode::switching ||
+			appliedGlobalPause_.load() != globalPause.load();
+		const char *reason = (recent && !transitioning && history_.tick) ? history_.current : "Status.Warming";
+		const bool zero = operatingMode_.load() == OperatingMode::automatic && blurIntensity_.load() == 0;
+		return protectionStatus(obs_source_enabled(source_), active, zero, reason, history_.blurred);
+	}
+
+	ProtectionCheck inspectProtection()
+	{
+		ProtectionCheck check;
+		const auto enabled = obs_source_enabled(source_);
+		auto *parent = obs_filter_get_parent(source_);
+		const auto active = parent && obs_source_active(parent);
+		const auto mode = operatingMode_.load();
+		OutputHistory output;
+		{
+			std::lock_guard lock(statusMutex_);
+			output = history_;
+		}
+		const auto now = os_gettime_ns();
+		const auto rendered = lastRenderAt_.load();
+		const bool recent = enabled && active && rendered && now >= rendered && now - rendered < sessionGap * 4 &&
+			output.tick && !resetRequested_.load() && !suspended_.load() &&
+			appliedGlobalPause_.load() == globalPause.load();
+		const auto [workerState, graph] = worker_.checkState();
+		const auto modelState = modelSettingsError_.load() ? ModelState::error : workerState;
+
+		auto *settings = obs_source_get_settings(source_);
+		check.fast = obs_data_get_int(settings, "model") == 320;
+		const auto path = selectedModelPath(settings, check.fast);
+		if (!path.empty())
+			check.modelPath = std::filesystem::path(std::u8string(path.begin(), path.end()));
+		const auto *selection = obs_data_get_string(settings, "audio_source");
+		const bool audioSelected = *selection;
+		const auto offset = AudioSync::inspectOffset(source_, selection);
+		obs_data_release(settings);
+
+		// Validate the shader in the existing graphics context without drawing to the scene.
+		bool effectAvailable = false;
+		obs_video_info video{};
+		if (obs_get_video_info(&video)) {
+			obs_enter_graphics();
+			{
+				Blur probe;
+				effectAvailable = gs_get_device_type() == GS_DEVICE_DIRECT3D_11 && probe.available();
+			}
+			obs_leave_graphics();
+		}
+		const auto add = [&](const char *label, const std::string &value) {
+			check.details += obs_module_text(label);
+			check.details += value;
+			check.details += '\n';
+		};
+		add("Check.Filter", obs_module_text(!enabled ? "Dock.Disabled" : !active ? "Dock.Inactive" :
+			mode == OperatingMode::manual ? "Mode.Manual" : mode == OperatingMode::automatic
+			? "Mode.Auto" : "Session.ModeSwitch"));
+		add("Check.Detector", obs_module_text(mode == OperatingMode::manual ? "Check.NotUsed" : modelReason(modelState)));
+		if (modelState == ModelState::ready && graph.directmlNodes > 0) {
+			add("Check.Provider", "DirectML · " + std::to_string(graph.directmlNodes) +
+				" / " + std::to_string(graph.directmlNodes + graph.otherNodes) + obs_module_text("Check.Nodes"));
+		} else {
+			add("Check.Provider", obs_module_text("Check.Unknown"));
+		}
+		add("Check.Effect", obs_module_text(effectAvailable ? "Check.EffectReady" : "Check.EffectUnavailable"));
+		add("Check.Buffer", obs_module_text(mode == OperatingMode::manual ? "Check.NotUsed" :
+			recent && output.delayedFrame ? "Check.BufferReady" : "Check.BufferPending"));
+		add("Check.AudioSource", obs_module_text(offset ? "Check.AudioLinked" :
+			audioSelected ? "Check.AudioMissing" : "Session.AudioNone"));
+		add("Session.Audio", offset ? std::to_string(*offset / 1'000'000) + obs_module_text("Session.Milliseconds")
+					   : obs_module_text("Check.Unknown"));
+		add("Check.Output", obs_module_text(recent ? output.current : "NoOutput"));
+		return check;
+	}
+
+	void resetFilter()
+	{
+		auto *current = obs_source_get_settings(source_);
+		auto *replacement = copyWithDefaultFilterSettings(current);
+		obs_data_release(current);
+		invalidate();
+		obs_source_reset_settings(source_, replacement);
+		obs_data_release(replacement);
+		obs_source_update_properties(source_);
+	}
+
+	std::string sessionDetails() const
+	{
+		const auto sample = diagnostics.session(diagnosticSource_);
+		if (!sample)
+			return {};
+		const auto mode = operatingMode_.load();
+		const bool enabled = obs_source_enabled(source_);
+		const auto *modeText = !enabled || suspended_.load() ? "Session.ModeOff"
+			: mode == OperatingMode::automatic ? "Mode.Auto"
+			: mode == OperatingMode::manual ? "Mode.Manual" : "Session.ModeSwitch";
+		const char *audio = "Session.AudioOff";
+		if (enabled && !suspended_.load() && mode == OperatingMode::automatic) {
+			auto *settings = obs_source_get_settings(source_);
+			const bool selected = *obs_data_get_string(settings, "audio_source");
+			obs_data_release(settings);
+			audio = "Session.AudioNone";
+			if (selected) {
+				switch (audio_.status()) {
+				case AudioSync::Status::applied: audio = "Session.AudioApplied"; break;
+				case AudioSync::Status::waiting: audio = "Session.AudioWaiting"; break;
+				case AudioSync::Status::unavailable: audio = "Session.AudioUnavailable"; break;
+				}
+			}
+		}
+
+		std::string text;
+		const auto field = [&](const char *name, const std::string &value) {
+			text += obs_module_text(name);
+			text += value;
+			text += '\n';
+		};
+		const auto formatted = [](const char *format, double value) {
+			char buffer[48]{};
+			std::snprintf(buffer, sizeof(buffer), format, value);
+			return std::string(buffer);
+		};
+		field("Session.Runtime", formatted("%.1f", double(sample->elapsedNs) / 1e9) + obs_module_text("Session.Seconds"));
+		field("Session.Mode", obs_module_text(modeText));
+		field("Session.Rate", formatted("%.1f", sample->analysesPerSecond) + obs_module_text("Session.PerSecond"));
+		field("Session.Analysis", sample->analyzed
+			? formatted("%.2f", sample->meanAnalysisMs) + obs_module_text("Session.Milliseconds") : "—");
+		field("Session.Episodes", std::to_string(sample->episodes));
+		field("Session.Frames", std::to_string(sample->positiveFrames));
+		field("Session.Blur", formatted("%.1f", double(sample->blurredNs) / 1e9) + obs_module_text("Session.Seconds"));
+		field("Session.Skipped", std::to_string(sample->skipped));
+		field("Session.Emergency", std::to_string(sample->emergency));
+		field("Session.Audio", obs_module_text(audio));
+		field("Session.Lost", std::to_string(sample->lost));
+		return text;
+	}
+
+	void load(obs_data_t *settings)
+	{
+		restored_ = true;
+		if (!obs_data_has_user_value(settings, "blurguard_settings_version") &&
+		    !obs_data_has_user_value(settings, "sensitivity")) {
+			obs_data_set_int(settings, "sensitivity", 75);
+			update(settings);
+		}
+		// During filter_add the linked application may not have been loaded yet.
+		updateAudio();
+	}
+
+	bool restored() const { return restored_.load(); }
+	obs_data_t *savedSettings() const { return obs_source_get_settings(source_); }
+
+	bool needsModelFile() const
+	{
+		const auto state = worker_.state();
+		return modelSettingsError_.load() || state == ModelState::empty || state == ModelState::error;
+	}
+#endif
+
 	void update(obs_data_t *settings)
 	{
+		const bool paused = globalPause.load();
+		appliedGlobalPause_ = paused;
+		const auto requested = wantsManualMode(obs_data_get_int(settings, "operating_mode") == 1, paused)
+			? OperatingMode::manual : OperatingMode::automatic;
+		if (operatingMode_.load() != requested) {
+			operatingMode_ = OperatingMode::switching;
+			resetRequested_ = true;
+		}
+		if (requested == OperatingMode::manual)
+			releaseAutomaticRequested_ = true;
 #ifdef OBS_CENSOR_TEST_BUILD
-		(void)settings;
+		if (obs_data_has_user_value(settings, "blur"))
+			blurIntensity_ = static_cast<int>(std::clamp(obs_data_get_int(settings, "blur"), 0ll, 100ll));
 #else
 		try {
-			audio_.update(source_, obs_data_get_string(settings, "audio_source"));
+			const bool runAutomatic = requested == OperatingMode::automatic &&
+				!suspended_.load() && obs_source_enabled(source_);
+			if (!runAutomatic)
+				audio_.restore(source_);
+			else
+				audio_.update(source_, obs_data_get_string(settings, "audio_source"));
 			blurIntensity_ = static_cast<int>(std::clamp(obs_data_get_int(settings, "blur"), 0ll, 100ll));
 			const auto duration = [](obs_data_t *data, const char *key, long long maximum) {
 				return static_cast<uint32_t>(std::clamp(obs_data_get_int(data, key), 0ll, maximum));
@@ -557,17 +1059,15 @@ public:
 				obs_data_set_int(settings, "model", 640);
 			const bool fast = obs_data_get_int(settings, "model") == 320;
 			const auto model = fast ? Model::fast : Model::detail;
-			std::string path = obs_data_get_string(settings, fast ? "model_path_320" : "model_path");
-			if (path.empty()) {
-				char *local = obs_module_file(fast ? "models/320n.onnx" : "models/640m.onnx");
-				if (local) {
-					std::unique_ptr<char, decltype(&bfree)> file(local, bfree);
-					path = file.get();
-				}
-			}
+			const auto path = runAutomatic ? selectedModelPath(settings, fast) : std::string{};
 			const auto sensitivity = static_cast<int>(std::clamp(obs_data_get_int(settings, "sensitivity"), 0ll, 99ll));
-			if (worker_.configure(path.c_str(), model, sensitivity, obs_data_get_bool(settings, "hide_male_breast"),
-					      resetRequested_) || modelSettingsError_.load()) {
+			diagnosticOptions_ = static_cast<unsigned>(sensitivity) |
+				(unsigned(obs_data_get_bool(settings, "hide_male_breast")) << 8) | ((fast ? 320u : 640u) << 16);
+			bool pending = false;
+			const bool configured = worker_.configure(path.c_str(), model, sensitivity,
+				obs_data_get_bool(settings, "hide_male_breast"), resetRequested_, pending);
+			workerRestartPending_ = pending;
+			if (configured || modelSettingsError_.load()) {
 				std::lock_guard lock(statusMutex_);
 				history_ = {};
 				changing_ = configured_;
@@ -580,10 +1080,12 @@ public:
 		} catch (const std::exception &error) {
 			blog(LOG_ERROR, "[BlurGuard] Model settings could not be updated: %s", error.what());
 			modelSettingsError_ = true;
+			operatingMode_ = requested;
 			return;
 		}
 		modelSettingsError_ = false;
 #endif
+		operatingMode_ = requested;
 	}
 
 	void connectParent(obs_source_t *parent, bool attach)
@@ -599,7 +1101,7 @@ public:
 			if (attach) {
 				registerHotkey(parent);
 #ifndef OBS_CENSOR_TEST_BUILD
-				updateAudio();
+				updateStoredSettings();
 #endif
 			} else {
 				unregisterHotkey();
@@ -612,6 +1114,66 @@ public:
 	}
 
 	void invalidate() { resetRequested_ = true; }
+	void tick()
+	{
+		const auto now = os_gettime_ns();
+		auto *parent = obs_filter_get_parent(source_);
+		const bool enabled = obs_source_enabled(source_);
+		const auto lastRender = lastRenderAt_.load();
+		const bool recentRender = lastRender && now >= lastRender && now - lastRender < sessionGap;
+		const bool inUse = parent && (obs_source_showing(parent) || obs_source_active(parent) || recentRender);
+#ifndef OBS_CENSOR_TEST_BUILD
+		if (enabled && inUse && now >= diagnosticHeartbeat_) {
+			diagnosticHeartbeat_ = now + 500'000'000;
+			const auto modelState = modelSettingsError_.load() ? ModelState::error : worker_.state();
+			const auto model = modelState == ModelState::empty ? 0u : side_.load();
+			const auto options = std::uint64_t(diagnosticOptions_.load()) |
+				(std::uint64_t(blurIntensity_.load()) << 32) | (std::uint64_t(operatingMode_.load()) << 40);
+			publish(DiagnosticKind::settings, {}, options, timingMs_.load());
+			if (const auto format = diagnosticBuffer_.load())
+				publish(DiagnosticKind::bufferFormat, {}, format);
+			publish(DiagnosticKind::active, {}, worker_.queueDepth(), model * 4 + static_cast<unsigned>(modelState));
+		}
+#endif
+		const bool release = resourceIdle_.shouldRelease(now, enabled, inUse);
+		bool suspended = suspended_.load();
+		// Once released, an inactive source stays suspended even if enabled
+		// again off-screen. A view or an actual render will request it back.
+		if (release && !suspended) {
+			suspended_ = true;
+			suspended = true;
+			resetRequested_ = true;
+#ifndef OBS_CENSOR_TEST_BUILD
+			audio_.restore(source_);
+			worker_.stop();
+			workerRestartPending_ = false;
+#endif
+			obs_enter_graphics();
+			releaseAutomaticGraphics();
+			releaseManualTarget();
+			blur_.reset();
+			obs_leave_graphics();
+			blog(LOG_INFO, "[BlurGuard] Resources released (%s)", enabled ? "hidden" : "disabled");
+		}
+		if (!release && enabled && inUse && suspended) {
+			suspended_ = false;
+			resetRequested_ = true;
+			updateStoredSettings();
+		}
+		else if (!suspended && enabled && appliedGlobalPause_.load() != globalPause.load()) {
+			updateStoredSettings();
+		}
+#ifndef OBS_CENSOR_TEST_BUILD
+		else if (!suspended && workerRestartPending_.load())
+			updateStoredSettings();
+#endif
+		if (releaseAutomaticRequested_.exchange(false)) {
+			obs_enter_graphics();
+			releaseAutomaticGraphics();
+			obs_leave_graphics();
+		}
+	}
+
 	std::string status() const
 	{
 		OutputHistory state;
@@ -631,7 +1193,7 @@ public:
 #ifndef OBS_CENSOR_TEST_BUILD
 		text = obs_module_text(side == 320 ? "Fast" : "Detail");
 		text += " · ";
-		text += obs_module_text(modelReason(model));
+		text += obs_module_text(operatingMode_.load() == OperatingMode::manual ? "Mode.Manual" : modelReason(model));
 		text += "\n";
 		text += obs_module_text("Capture");
 		if (state.size.width && state.size.height) {
@@ -688,15 +1250,20 @@ public:
 
 	void render()
 	{
+		lastRenderAt_ = os_gettime_ns();
 		auto *parent = obs_filter_get_parent(source_);
 		const Size output{width(), height()};
 		lastWidth_ = output.width;
 		lastHeight_ = output.height;
 		Size actual{};
 		const auto mask = [&](const char *status) {
-			recordOutput(status, actual, {});
 			drawBlack(output);
+			recordOutput(status, actual, {});
 		};
+		if (suspended_.load() || appliedGlobalPause_.load() != globalPause.load()) {
+			mask("Status.Warming");
+			return;
+		}
 
 		if (!parent || !isCapture(parent) || obs_filter_get_target(source_) != parent) {
 			clearSession();
@@ -704,6 +1271,38 @@ public:
 			mask("Status.Source");
 			return;
 		}
+		const auto mode = operatingMode_.load();
+#ifndef OBS_CENSOR_TEST_BUILD
+		if (mode != diagnosticMode_) {
+			diagnosticMode_ = mode;
+			publish(DiagnosticKind::mode, {}, static_cast<unsigned>(mode));
+		}
+		const bool manual = manualRequested();
+		if (manual != diagnosticManual_) {
+			diagnosticManual_ = manual;
+			publish(manual ? DiagnosticKind::manualOn : DiagnosticKind::manualOff);
+		}
+#endif
+		if (mode == OperatingMode::switching) {
+			clearSession();
+			mask("Status.Switch");
+			return;
+		}
+		if (mode == OperatingMode::manual) {
+			clearSession();
+			actual = {obs_source_get_base_width(parent), obs_source_get_base_height(parent)};
+			if (!manualRequested() && operatingMode_.load() == OperatingMode::manual) {
+				releaseManualTarget();
+				obs_source_skip_video_filter(source_);
+				recordOutput("Status.ManualLive", actual, {});
+			} else if (operatingMode_.load() == OperatingMode::manual) {
+				renderManual(parent, actual, output);
+			} else {
+				mask("Status.Switch");
+			}
+			return;
+		}
+		releaseManualTarget();
 		const Size native{obs_source_get_base_width(parent), obs_source_get_base_height(parent)};
 		const auto tick = obs_get_video_frame_time();
 		const bool invalidated = resetRequested_.exchange(false);
@@ -733,6 +1332,10 @@ public:
 
 		if (invalidated || native != nativeSize_ || tick < lastTick_ || tick - lastTick_ > sessionGap) {
 			clearSession();
+#ifdef BG_NV12_BUFFER
+			if (invalidated || native != nativeSize_)
+				nv12Fallback_ = false;
+#endif
 			nativeSize_ = native;
 		}
 		const auto timing = timingMs_.load();
@@ -753,6 +1356,9 @@ public:
 		if (device != device_) {
 			clearSession();
 			device_ = device;
+#ifdef BG_NV12_BUFFER
+			nv12Fallback_ = false;
+#endif
 			context_.Reset();
 			device->GetImmediateContext(context_.GetAddressOf());
 		}
@@ -785,7 +1391,7 @@ public:
 				++rejected_;
 		});
 #endif
-		const auto selection = timeline_.select(tick, manual_.load());
+		const auto selection = timeline_.select(tick, manualRequested());
 #ifndef OBS_CENSOR_TEST_BUILD
 		if (selection.reason == BlockReason::unavailable || selection.reason == BlockReason::awaiting ||
 		    selection.reason == BlockReason::overloaded)
@@ -797,7 +1403,7 @@ public:
 			return;
 		}
 		const auto &slot = ring_[selection.frame->slot];
-		if (slot.id != selection.frame->id || !slot.target || resetRequested_.load()
+		if (slot.id != selection.frame->id || !slot.available() || resetRequested_.load()
 #ifndef OBS_CENSOR_TEST_BUILD
 		    || worker_.state() != ModelState::ready || modelSettingsError_.load()
 #endif
@@ -805,8 +1411,17 @@ public:
 			mask("Status.Graphics");
 			return;
 		}
+#ifdef BG_NV12_BUFFER
+		auto *texture = slot.nv12 ? nv12Buffer_->decode(slot.nv12) : gs_texrender_get_texture(slot.target);
+		if (!texture) {
+			fallbackToBgra();
+			mask("Status.Graphics");
+			return;
+		}
+#else
 		auto *texture = gs_texrender_get_texture(slot.target);
-		const auto reason = manual_.load() ? BlockReason::manual : selection.reason;
+#endif
+		const auto reason = manualRequested() ? BlockReason::manual : selection.reason;
 		if (reason == BlockReason::clear) {
 			if (drawTexture(texture, output, true))
 				recordOutput("Status.Clear", actual, {}, false, selection.frame);
@@ -814,19 +1429,120 @@ public:
 				mask("Status.Graphics");
 			return;
 		}
-		const auto intensity = blurIntensity_.load();
+		const auto intensity = reason == BlockReason::manual ? manualStrength(blurIntensity_.load()) : blurIntensity_.load();
 		if (!intensity && selection.verified && reason != BlockReason::manual &&
 		    drawTexture(texture, output, true)) {
 			recordOutput("Status.ZeroBlur", actual, selection.detection, false, selection.frame);
 			return;
 		}
-		const bool blurred = intensity && blur_->draw(texture, output, intensity);
+		const bool blurred = intensity > 0 && intensity < 100 && drawMeasuredBlur(texture, output, intensity,
+											 *selection.frame);
 		if (!blurred)
 			drawBlack(output);
 		recordOutput(reasonText(reason), actual, selection.detection, blurred, selection.frame);
 	}
 
 private:
+#ifndef OBS_CENSOR_TEST_BUILD
+	void publish(DiagnosticKind kind, Frame frame = {}, std::uint64_t value = 0, std::uint64_t detail = 0) const
+	{
+		diagnostics.push({os_gettime_ns(), diagnosticSource_, kind, frame, value, detail});
+	}
+
+	void recordDiagnosticOutput(std::string_view reason, Size size, bool blurred, std::optional<Frame> frame)
+	{
+		const auto correlated = frame.value_or(Frame{});
+		if (size.width && size.height && size != diagnosticSize_) {
+			diagnosticSize_ = size;
+			publish(DiagnosticKind::size, correlated, size.width, size.height);
+		}
+		const bool lost = reason == "Status.Source" || reason == "Status.Window";
+		if (lost != diagnosticSourceLost_) {
+			diagnosticSourceLost_ = lost;
+			publish(lost ? DiagnosticKind::sourceLost : DiagnosticKind::sourceRestored, correlated);
+		}
+		if (blurred != diagnosticBlurred_) {
+			diagnosticBlurred_ = blurred;
+			publish(blurred ? DiagnosticKind::blurBegin : DiagnosticKind::blurEnd, correlated);
+		}
+		const bool awaiting = reason == "Status.Awaiting";
+		const bool overload = reason == "Status.Overloaded";
+		const bool error = reason == "Status.Unavailable" || reason == "Status.Stale" ||
+				   reason == "Status.Graphics" || reason == "Status.ModelError";
+		if (awaiting || overload || error || lost || reason == "Status.ModelPath")
+			publish(DiagnosticKind::emergency, correlated);
+		if (awaiting)
+			publish(DiagnosticKind::deadline, correlated);
+		if (reason != diagnosticReason_ && (overload || error))
+			publish(overload ? DiagnosticKind::overload : DiagnosticKind::error, correlated);
+		diagnosticReason_ = reason;
+
+		const bool clear = reason == "Status.Clear" || reason == "Status.ManualLive";
+		const auto presentation = clear ? 0u : blurred ? 1u : reason == "Status.ZeroBlur" ? 3u : 2u;
+		publish(DiagnosticKind::output, correlated, presentation);
+	}
+#endif
+
+	bool manualRequested() const
+	{
+		const auto *parent = obs_filter_get_parent(source_);
+		return manual_.load() || (globalManual.load() && parent && obs_source_active(parent));
+	}
+
+	void releaseManualTarget()
+	{
+		if (manualTarget_) {
+			gs_texrender_destroy(manualTarget_);
+			manualTarget_ = nullptr;
+		}
+	}
+
+	void renderManual(obs_source_t *parent, Size native, Size output)
+	{
+		const auto strength = manualStrength(blurIntensity_.load());
+		bool blurred = false;
+		if (strength > 0 && strength < 100 && native.width && native.height &&
+		    gs_get_device_type() == GS_DEVICE_DIRECT3D_11 &&
+		    obs_source_get_color_space(parent, 0, nullptr) == GS_CS_SRGB) {
+			const auto pixels = native.width > maxWidth || native.height > maxHeight
+				? fit(native, {maxWidth, maxHeight}) : native;
+			if (beginTarget(manualTarget_, pixels, native)) {
+				obs_source_video_render(parent);
+				gs_texrender_end(manualTarget_);
+				blurred = drawMeasuredBlur(gs_texrender_get_texture(manualTarget_), output, strength);
+			}
+		}
+		if (!blurred)
+			drawBlack(output);
+		recordOutput("Status.Manual", native, {}, blurred);
+	}
+
+	bool drawBlur(gs_texture_t *texture, Size output, int strength)
+	{
+		if (!blur_)
+			blur_.emplace();
+		return blur_->draw(texture, output, strength);
+	}
+
+	bool drawMeasuredBlur(gs_texture_t *texture, Size output, int strength, [[maybe_unused]] Frame frame = {})
+	{
+#ifndef OBS_CENSOR_TEST_BUILD
+		const auto start = os_gettime_ns();
+#endif
+		const bool blurred = drawBlur(texture, output, strength);
+#ifndef OBS_CENSOR_TEST_BUILD
+		publish(DiagnosticKind::blurTime, frame, os_gettime_ns() - start);
+#endif
+		return blurred;
+	}
+
+	void updateStoredSettings()
+	{
+		auto *settings = obs_source_get_settings(source_);
+		update(settings);
+		obs_data_release(settings);
+	}
+
 	void recordOutput(const char *reason, Size size, Detection hit, bool blurred = false,
 			  std::optional<Frame> frame = {})
 	{
@@ -834,6 +1550,7 @@ private:
 		std::lock_guard lock(statusMutex_);
 		auto &state = history_;
 		state.size = size;
+		state.delayedFrame = frame.has_value();
 		std::string_view key(reason);
 #ifndef OBS_CENSOR_TEST_BUILD
 		if (changing_ && (key == "Status.ModelLoading" || key == "Status.Warming")) {
@@ -844,7 +1561,8 @@ private:
 		}
 #endif
 		const auto now = std::time(nullptr);
-		const int mode = key == "Status.Clear" ? 0 : blurred ? 1 : 2;
+		const bool clear = key == "Status.Clear" || key == "Status.ManualLive";
+		const int mode = clear ? 0 : blurred ? 1 : 2;
 		if ((mode != loggedMode_ || key != loggedReason_) && tick >= nextTransitionLog_) {
 			blog(LOG_INFO, "[BlurGuard] output=%s reason=%s capture_ms=%llu session=%llu frame=%llu",
 			     mode == 0 ? "clear" : mode == 1 ? "blur" : "black", reason,
@@ -860,7 +1578,7 @@ private:
 			state.changed = now;
 			state.blurred = blurred;
 		}
-		if (key != "Status.Clear") {
+		if (!clear) {
 			state.last = reason;
 			state.lastTime = now;
 			state.lastBlurred = blurred;
@@ -869,6 +1587,9 @@ private:
 		if (tick == state.tick)
 			return;
 		state.tick = tick;
+#ifndef OBS_CENSOR_TEST_BUILD
+		recordDiagnosticOutput(key, size, blurred, frame);
+#endif
 		if (key == "Status.Detected") {
 			++state.detections;
 			state.hit = hit;
@@ -899,6 +1620,8 @@ private:
 #ifndef OBS_CENSOR_TEST_BUILD
 	void updateAudio()
 	{
+		if (suspended_.load() || operatingMode_.load() != OperatingMode::automatic)
+			return;
 		auto *settings = obs_source_get_settings(source_);
 		audio_.update(source_, obs_data_get_string(settings, "audio_source"));
 		obs_data_release(settings);
@@ -911,14 +1634,29 @@ private:
 		// Store the binding on the capture instead, keyed by the saved filter UUID.
 		std::array<char, 80> name{};
 		std::snprintf(name.data(), name.size(), "obs_censor.toggle.%s", obs_source_get_uuid(source_));
+#ifdef OBS_CENSOR_TEST_BUILD
 		hotkey_ = obs_hotkey_register_source(parent, name.data(), obs_module_text("Hotkey"),
 			[](void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
-				auto &manual = static_cast<Filter *>(data)->manual_;
-				if (pressed) {
-					bool previous = manual.load();
-					while (!manual.compare_exchange_weak(previous, !previous)) {}
-				}
+				if (pressed)
+					toggle(static_cast<Filter *>(data)->manual_);
 			}, this);
+#else
+		// Read the old saved binding through OBS, then discard the temporary registration.
+		const auto old = obs_hotkey_register_source(parent, name.data(), obs_module_text("Hotkey"),
+			[](void *, obs_hotkey_id, obs_hotkey_t *, bool) {}, nullptr);
+		if (old == OBS_INVALID_HOTKEY_ID)
+			return;
+		auto *binding = obs_hotkey_save(old);
+		obs_hotkey_unregister(old);
+		std::lock_guard lock(legacyBindingMutex);
+		if (!legacyBinding && obs_data_array_count(binding)) {
+			legacyBinding = binding;
+			if (profileReady && frontendConfig)
+				migrateLegacyBinding(frontendConfig());
+		} else {
+			obs_data_array_release(binding);
+		}
+#endif
 	}
 
 	void unregisterHotkey()
@@ -950,6 +1688,18 @@ private:
 		       calldata_bool(&data, "hooked");
 	}
 
+#ifdef BG_NV12_BUFFER
+	void fallbackToBgra()
+	{
+		nv12Fallback_ = true;
+		blog(LOG_WARNING, "[BlurGuard] NV12 conversion failed. Resetting the delay buffer to BGRA.");
+#ifndef OBS_CENSOR_TEST_BUILD
+		publish(DiagnosticKind::bufferFormat, {}, 1, 1);
+#endif
+		clearSession();
+	}
+#endif
+
 	void releaseTargets()
 	{
 		for (auto &slot : ring_) {
@@ -957,7 +1707,13 @@ private:
 				gs_texrender_destroy(slot.target);
 			slot = {};
 		}
+#ifdef BG_NV12_BUFFER
+		gs_texrender_destroy(nv12Capture_);
+		nv12Capture_ = nullptr;
+		nv12Buffer_->releaseDecoded();
+#endif
 #ifndef OBS_CENSOR_TEST_BUILD
+		diagnosticBuffer_ = 0;
 		if (scaled_)
 			gs_texrender_destroy(scaled_);
 		scaled_ = nullptr;
@@ -973,6 +1729,10 @@ private:
 	{
 		if (!lastTick_)
 			return;
+#ifndef OBS_CENSOR_TEST_BUILD
+		publish(DiagnosticKind::bufferReset, diagnosticLastFrame_);
+		diagnosticLastFrame_ = {};
+#endif
 		lastTick_ = 0;
 		timeline_.reset();
 		releaseTargets();
@@ -981,22 +1741,53 @@ private:
 #endif
 	}
 
+	void releaseAutomaticGraphics()
+	{
+		clearSession();
+#ifndef OBS_CENSOR_TEST_BUILD
+		context_.Reset();
+		device_ = nullptr;
+#endif
+	}
+
 	void capture(obs_source_t *parent, Size native, uint64_t tick)
 	{
+#ifndef OBS_CENSOR_TEST_BUILD
+		const auto start = os_gettime_ns();
+#endif
 		const auto frame = timeline_.push(tick);
+#ifndef OBS_CENSOR_TEST_BUILD
+		if (diagnosticLastFrame_.id.sequence && diagnosticLastFrame_.id.session != frame.id.session)
+			publish(DiagnosticKind::bufferReset, diagnosticLastFrame_);
+		diagnosticLastFrame_ = frame;
+#endif
 		auto &slot = ring_[frame.slot];
 		slot.id = {};
 		const auto pixels = native.width > maxWidth || native.height > maxHeight
 			? fit(native, {maxWidth, maxHeight}) : native;
-		if (!beginTarget(slot.target, pixels, native)) {
+#ifdef BG_NV12_BUFFER
+		const bool compatible = gs_get_device_type() == GS_DEVICE_DIRECT3D_11 && gs_nv12_available() &&
+			nv12SizeSupported(pixels.width, pixels.height);
+		if (!nv12Fallback_ && compatible && !nv12Buffer_->ready(nv12EffectPath_.get()))
+			nv12Fallback_ = true;
+		const bool useNv12 = compatible && !nv12Fallback_;
+		auto *&target = useNv12 ? nv12Capture_ : slot.target;
+#else
+		auto *&target = slot.target;
+#endif
+		if (!beginTarget(target, pixels, native)) {
 			timeline_.resolve(frame.id, Decision::failed);
+#ifndef OBS_CENSOR_TEST_BUILD
+			publish(DiagnosticKind::capture, frame, os_gettime_ns() - start);
+			publish(DiagnosticKind::skipped, frame);
+#endif
 			return;
 		}
 		gs_blend_state_push();
 		gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 		obs_source_video_render(parent);
 		gs_blend_state_pop();
-		gs_texrender_end(slot.target);
+		gs_texrender_end(target);
 		slot.id = frame.id;
 
 #ifdef OBS_CENSOR_TEST_BUILD
@@ -1006,10 +1797,30 @@ private:
 #else
 		++captured_;
 		pollReadbacks();
-		if (!stage(frame, gs_texrender_get_texture(slot.target), native)) {
+		if (!stage(frame, gs_texrender_get_texture(target), native)) {
 			++dropped_;
+			publish(DiagnosticKind::skipped, frame);
 			timeline_.resolve(frame.id, Decision::failed);
 		}
+#endif
+#ifdef BG_NV12_BUFFER
+		if (useNv12 && !nv12Buffer_->encode(gs_texrender_get_texture(target), slot.nv12, nv12EffectPath_.get())) {
+			fallbackToBgra();
+			return;
+		}
+		if (!reportedNv12_ || *reportedNv12_ != useNv12) {
+			blog(LOG_INFO, "[BlurGuard] Delay buffer: %s (%ux%u)",
+			     useNv12 ? "NV12" : "BGRA fallback", pixels.width, pixels.height);
+			reportedNv12_ = useNv12;
+		}
+#endif
+#ifndef OBS_CENSOR_TEST_BUILD
+#ifdef BG_NV12_BUFFER
+		diagnosticBuffer_ = useNv12 ? 2 : 1;
+#else
+		diagnosticBuffer_ = 1;
+#endif
+		publish(DiagnosticKind::capture, frame, os_gettime_ns() - start);
 #endif
 	}
 
@@ -1122,6 +1933,9 @@ private:
 			}
 			if (!submitted) {
 				++dropped_;
+				publish(DiagnosticKind::skipped, *item.frame);
+				if (SUCCEEDED(result))
+					publish(DiagnosticKind::overload, *item.frame);
 				timeline_.resolve(item.frame->id, SUCCEEDED(result) ? Decision::overloaded : Decision::failed);
 			}
 			item.frame.reset();
@@ -1149,11 +1963,19 @@ private:
 	obs_hotkey_id hotkey_{OBS_INVALID_HOTKEY_ID};
 	std::atomic<bool> manual_{false};
 	std::atomic<bool> resetRequested_{true};
-	std::atomic<int> blurIntensity_{100};
+	std::atomic<int> blurIntensity_{99};
+	std::atomic<OperatingMode> operatingMode_{OperatingMode::automatic};
+	std::atomic<bool> appliedGlobalPause_{false};
+	std::atomic<bool> suspended_{false};
+	std::atomic<bool> releaseAutomaticRequested_{false};
+	std::atomic<uint64_t> lastRenderAt_{0};
+	ResourceIdle resourceIdle_;
+	gs_texrender_t *manualTarget_{};
 	std::atomic<uint32_t> timingMs_{(1000u << 16) | 2000u};
 	mutable std::mutex statusMutex_;
 	OutputHistory history_{};
 #ifndef OBS_CENSOR_TEST_BUILD
+	std::atomic<bool> restored_{false};
 	bool configured_{};
 	bool changing_{};
 #endif
@@ -1169,9 +1991,26 @@ private:
 	std::optional<Blur> blur_{std::in_place};
 	Timeline timeline_;
 	std::array<TextureSlot, frameCapacity> ring_{};
+#ifdef BG_NV12_BUFFER
+	std::optional<Nv12Buffer> nv12Buffer_{std::in_place};
+	std::unique_ptr<char, decltype(&bfree)> nv12EffectPath_{obs_module_file("nv12-buffer.effect"), bfree};
+	gs_texrender_t *nv12Capture_{};
+	bool nv12Fallback_{};
+	std::optional<bool> reportedNv12_;
+#endif
 #ifndef OBS_CENSOR_TEST_BUILD
+	std::atomic<unsigned> diagnosticBuffer_{};
 	AudioSync audio_;
-	AnalysisWorker worker_;
+	const std::uint64_t diagnosticSource_{diagnostics.allocateSource()};
+	AnalysisWorker worker_{diagnosticSource_};
+	std::atomic<unsigned> diagnosticOptions_{};
+	std::uint64_t diagnosticHeartbeat_{};
+	OperatingMode diagnosticMode_{OperatingMode::switching};
+	std::string_view diagnosticReason_{};
+	Frame diagnosticLastFrame_{};
+	Size diagnosticSize_{};
+	bool diagnosticManual_{}, diagnosticBlurred_{}, diagnosticSourceLost_{};
+	std::atomic<bool> workerRestartPending_{false};
 	std::atomic<uint32_t> side_{inputSize};
 	ComPtr<ID3D11Texture2D> previous_;
 	FrameId previousId_{};
@@ -1191,14 +2030,99 @@ private:
 #endif
 };
 
+#ifndef OBS_CENSOR_TEST_BUILD
+const char *recordingText()
+{
+	const char *status = "Diagnostics.Idle";
+	switch (diagnostics.state()) {
+	case RecordingState::idle: break;
+	case RecordingState::saved: status = "Diagnostics.Saved"; break;
+	case RecordingState::limited: status = "Diagnostics.Limited"; break;
+	case RecordingState::starting: status = "Diagnostics.Starting"; break;
+	case RecordingState::recording: status = "Diagnostics.Recording"; break;
+	case RecordingState::stopping: status = "Diagnostics.Stopping"; break;
+	case RecordingState::error: status = "Diagnostics.Error"; break;
+	}
+	return obs_module_text(status);
+}
+
+std::string diagnosticsStatus()
+{
+	const auto sample = diagnostics.latest();
+	std::string text = recordingText();
+	text += "\n";
+	text += obs_module_text("Diagnostics.Active");
+	text += std::to_string(sample.active);
+	text += obs_module_text("Diagnostics.Analyzed");
+	text += std::to_string(sample.analyzed);
+	text += obs_module_text("Diagnostics.Reused");
+	text += std::to_string(sample.reused);
+	text += obs_module_text("Diagnostics.Skipped");
+	text += std::to_string(sample.skipped);
+	text += obs_module_text("Diagnostics.Lost");
+	text += std::to_string(sample.lost);
+	return text;
+}
+
+std::string diagnosticsFolder()
+{
+	std::unique_ptr<char, decltype(&bfree)> dir(obs_module_config_path("diagnostics"), bfree);
+	return dir ? dir.get() : "";
+}
+
+void startDiagnosticRecording()
+{
+	const auto path = diagnosticsFolder();
+	if (!path.empty())
+		diagnostics.startRecording(std::filesystem::path(std::u8string(path.begin(), path.end())));
+}
+
+bool startDiagnostics(obs_properties_t *props, obs_property_t *, void *)
+{
+	startDiagnosticRecording();
+	obs_property_set_description(obs_properties_get(props, "diagnostics_status"), diagnosticsStatus().c_str());
+	return true;
+}
+
+bool stopDiagnostics(obs_properties_t *props, obs_property_t *, void *)
+{
+	diagnostics.stopRecording();
+	obs_property_set_description(obs_properties_get(props, "diagnostics_status"), diagnosticsStatus().c_str());
+	return true;
+}
+
+void updateSettingsVisibility(obs_properties_t *props, obs_data_t *settings, const Filter *filter)
+{
+	const bool automatic = obs_data_get_int(settings, "operating_mode") != 1;
+	const bool repair = automatic && (!filter || filter->needsModelFile());
+	const bool detail = obs_data_get_int(settings, "model") == 640;
+	obs_property_set_visible(obs_properties_get(props, "advanced_toggle"), automatic);
+	obs_property_set_visible(obs_properties_get(props, "model_repair"), repair);
+	obs_property_set_visible(obs_properties_get(props, "model_path_320"), repair && !detail);
+	obs_property_set_visible(obs_properties_get(props, "model_path"), repair && detail);
+	if (!automatic) {
+		obs_property_set_visible(obs_properties_get(props, "advanced"), false);
+		obs_property_set_description(obs_properties_get(props, "advanced_toggle"), obs_module_text("AdvancedShow"));
+	}
+}
+#endif
+
 obs_properties_t *properties(void *data)
 {
 	auto *props = obs_properties_create();
+	auto *filter = static_cast<Filter *>(data);
 #ifndef OBS_CENSOR_TEST_BUILD
-	auto *model = obs_properties_add_list(props, "model", obs_module_text("Model"),
-					      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(model, obs_module_text("Fast"), 320);
-	obs_property_list_add_int(model, obs_module_text("Detail"), 640);
+	if (!filter || !filter->restored())
+		obs_properties_add_text(props, "setup_help", obs_module_text("SetupHelp"), OBS_TEXT_INFO);
+	auto *operatingMode = obs_properties_add_list(props, "operating_mode", obs_module_text("OperatingMode"),
+						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(operatingMode, obs_module_text("Mode.Auto"), 0);
+	obs_property_list_add_int(operatingMode, obs_module_text("Mode.Manual"), 1);
+	obs_property_set_modified_callback2(operatingMode,
+		[](void *context, obs_properties_t *p, obs_property_t *, obs_data_t *settings) {
+			updateSettingsVisibility(p, settings, static_cast<Filter *>(context));
+			return true;
+		}, filter);
 	auto *blur = obs_properties_add_int_slider(props, "blur", obs_module_text("BlurStrength"), 0, 100, 1);
 	obs_property_set_long_description(blur, obs_module_text("BlurHelp"));
 	auto *warning = obs_properties_add_text(props, "zero_warning", obs_module_text("ZeroWarning"), OBS_TEXT_INFO);
@@ -1210,7 +2134,6 @@ obs_properties_t *properties(void *data)
 #else
 	obs_properties_add_text(props, "test_notice", obs_module_text("TestNotice"), OBS_TEXT_INFO);
 #endif
-	auto *filter = static_cast<Filter *>(data);
 	const std::string state = filter ? filter->status() : obs_module_text("Status.Warming");
 	obs_properties_add_text(props, "state", state.c_str(), OBS_TEXT_INFO);
 	obs_properties_add_button2(props, "refresh", obs_module_text("Refresh"),
@@ -1219,9 +2142,18 @@ obs_properties_t *properties(void *data)
 			if (!instance)
 				return false;
 			obs_property_set_description(obs_properties_get(p, "state"), instance->status().c_str());
+#ifndef OBS_CENSOR_TEST_BUILD
+			obs_property_set_description(obs_properties_get(p, "diagnostics_status"), diagnosticsStatus().c_str());
+			auto *settings = instance->savedSettings();
+			updateSettingsVisibility(p, settings, instance);
+			obs_data_release(settings);
+#endif
 			return true;
 		}, nullptr);
 #ifndef OBS_CENSOR_TEST_BUILD
+	obs_properties_add_text(props, "diagnostics_status", diagnosticsStatus().c_str(), OBS_TEXT_INFO);
+	obs_properties_add_button2(props, "diagnostics_start", obs_module_text("Diagnostics.Start"), startDiagnostics, nullptr);
+	obs_properties_add_button2(props, "diagnostics_stop", obs_module_text("Diagnostics.Stop"), stopDiagnostics, nullptr);
 	obs_properties_add_button2(props, "advanced_toggle", obs_module_text("AdvancedShow"),
 		[](obs_properties_t *p, obs_property_t *button, void *) {
 			auto *group = obs_properties_get(p, "advanced");
@@ -1250,30 +2182,137 @@ obs_properties_t *properties(void *data)
 	auto *lead = obs_properties_add_int_slider(advanced, "lead_ms", obs_module_text("LeadMs"), 0, 2000, 100);
 	obs_property_set_long_description(lead, obs_module_text("LeadHelp"));
 	obs_properties_add_bool(advanced, "hide_male_breast", obs_module_text("HideMaleBreast"));
-	obs_properties_add_path(advanced, "model_path_320", obs_module_text("FastPath"), OBS_PATH_FILE, "ONNX (*.onnx)", nullptr);
-	obs_properties_add_path(advanced, "model_path", obs_module_text("ModelPath"), OBS_PATH_FILE, "ONNX (*.onnx)", nullptr);
 	auto *group = obs_properties_add_group(props, "advanced", obs_module_text("Advanced"), OBS_GROUP_NORMAL, advanced);
 	obs_property_set_visible(group, false);
+	obs_properties_add_text(props, "model_repair", obs_module_text("ModelRepair"), OBS_TEXT_INFO);
+	obs_properties_add_path(props, "model_path_320", obs_module_text("FastPath"), OBS_PATH_FILE, "ONNX (*.onnx)", nullptr);
+	obs_properties_add_path(props, "model_path", obs_module_text("ModelPath"), OBS_PATH_FILE, "ONNX (*.onnx)", nullptr);
 #endif
 	return props;
 }
 
 } // namespace
 
+#ifndef OBS_CENSOR_TEST_BUILD
+namespace {
+using SourceRef = std::unique_ptr<obs_source_t, decltype(&obs_source_release)>;
+
+std::vector<DockFilter> dockFilters()
+{
+	std::vector<SourceRef> parents;
+	obs_enum_sources([](void *data, obs_source_t *parent) {
+		static_cast<std::vector<SourceRef> *>(data)->emplace_back(obs_source_get_ref(parent), obs_source_release);
+		return true;
+	}, &parents);
+	std::vector<DockFilter> result;
+	for (const auto &parent : parents) {
+		if (!parent)
+			continue;
+		std::vector<SourceRef> filters;
+		obs_source_enum_filters(parent.get(), [](obs_source_t *, obs_source_t *filter, void *data) {
+			if (std::string_view(obs_source_get_id(filter)) == filterId)
+				static_cast<std::vector<SourceRef> *>(data)->emplace_back(obs_source_get_ref(filter), obs_source_release);
+		}, &filters);
+		for (const auto &filter : filters) {
+			if (!filter)
+				continue;
+			auto *instance = static_cast<Filter *>(obs_obj_get_data(filter.get()));
+			if (!instance)
+				continue;
+			const bool active = obs_source_active(parent.get());
+			const auto name = std::string(obs_source_get_name(parent.get())) + " / " + obs_source_get_name(filter.get());
+			result.push_back({obs_source_get_uuid(filter.get()), name, active, instance->dockStatus(active)});
+		}
+	}
+	std::ranges::sort(result, [](const DockFilter &a, const DockFilter &b) {
+		return a.name == b.name ? a.id < b.id : a.name < b.name;
+	});
+	return result;
+}
+
+std::string dockDetails(const char *id)
+{
+	const SourceRef source(obs_get_source_by_uuid(id), obs_source_release);
+	if (source && std::string_view(obs_source_get_id(source.get())) == filterId) {
+		if (auto *filter = static_cast<Filter *>(obs_obj_get_data(source.get())))
+			return filter->sessionDetails();
+	}
+	return {};
+}
+std::optional<ProtectionCheck> dockInspect(const char *id)
+{
+	const SourceRef source(obs_get_source_by_uuid(id), obs_source_release);
+	if (source && std::string_view(obs_source_get_id(source.get())) == filterId) {
+		if (auto *filter = static_cast<Filter *>(obs_obj_get_data(source.get())))
+			return filter->inspectProtection();
+	}
+	return std::nullopt;
+}
+
+bool dockResetFilter(const char *id)
+{
+	const SourceRef source(obs_get_source_by_uuid(id), obs_source_release);
+	if (source && std::string_view(obs_source_get_id(source.get())) == filterId) {
+		if (auto *filter = static_cast<Filter *>(obs_obj_get_data(source.get()))) {
+			filter->resetFilter();
+			return true;
+		}
+	}
+	return false;
+}
+} // namespace
+#endif
+
 bool obs_module_load(void)
 {
+	globalManual = false;
+	globalPause = false;
+	const auto callback = [](void *state, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+		if (pressed)
+			toggle(*static_cast<std::atomic<bool> *>(state));
+	};
+#ifndef OBS_CENSOR_TEST_BUILD
+	const auto frontend = GetModuleHandleW(L"obs-frontend-api.dll");
+	if (frontend) {
+		createHotkeyGroup();
+		diagnostics.startService();
+	}
+	if (hotkeyGroup) {
+		manualHotkey = obs_hotkey_register_output(hotkeyGroup, manualHotkeyName,
+			obs_module_text("Hotkey.Manual"), callback, &globalManual);
+		pauseHotkey = obs_hotkey_register_output(hotkeyGroup, pauseHotkeyName,
+			obs_module_text("Hotkey.Analysis"), callback, &globalPause);
+	} else
+#endif
+	{
+		const auto manualLabel = std::string("BlurGuard — ") + obs_module_text("Hotkey.Manual");
+		const auto pauseLabel = std::string("BlurGuard — ") + obs_module_text("Hotkey.Analysis");
+		manualHotkey = obs_hotkey_register_frontend(manualHotkeyName, manualLabel.c_str(), callback, &globalManual);
+		pauseHotkey = obs_hotkey_register_frontend(pauseHotkeyName, pauseLabel.c_str(), callback, &globalPause);
+	}
+#ifndef OBS_CENSOR_TEST_BUILD
+	connectFrontend(frontend);
+#endif
 	obs_source_info info{};
 #ifdef OBS_CENSOR_TEST_BUILD
 	info.id = "obs_censor_test_filter";
 #else
-	info.id = "obs_censor_filter";
+	info.id = filterId;
 	info.get_defaults = [](obs_data_t *settings) {
+		obs_data_set_default_int(settings, "operating_mode", 0);
 		obs_data_set_default_int(settings, "model", 320);
-		obs_data_set_default_int(settings, "blur", 75);
-		obs_data_set_default_int(settings, "sensitivity", 75);
+		obs_data_set_default_int(settings, "blur", 50);
+		obs_data_set_default_int(settings, "sensitivity", 85);
 		obs_data_set_default_int(settings, "hold_ms", 2000);
 		obs_data_set_default_int(settings, "lead_ms", 1000);
 		obs_data_set_default_bool(settings, "hide_male_breast", true);
+	};
+	info.load = [](void *data, obs_data_t *settings) { static_cast<Filter *>(data)->load(settings); };
+	info.save = [](void *, obs_data_t *settings) {
+		if (!obs_data_has_user_value(settings, "sensitivity"))
+			obs_data_set_int(settings, "sensitivity", obs_data_get_int(settings, "sensitivity"));
+		if (!obs_data_has_user_value(settings, "blurguard_settings_version"))
+			obs_data_set_int(settings, "blurguard_settings_version", settingsVersion);
 	};
 #endif
 	info.type = OBS_SOURCE_TYPE_FILTER;
@@ -1297,9 +2336,38 @@ bool obs_module_load(void)
 		static_cast<Filter *>(data)->connectParent(parent, false);
 	};
 	info.hide = [](void *data) { static_cast<Filter *>(data)->invalidate(); };
+	info.video_tick = [](void *data, float) { static_cast<Filter *>(data)->tick(); };
 	info.get_width = [](void *data) { return static_cast<Filter *>(data)->width(); };
 	info.get_height = [](void *data) { return static_cast<Filter *>(data)->height(); };
 	info.video_render = [](void *data, gs_effect_t *) { static_cast<Filter *>(data)->render(); };
 	obs_register_source(&info);
+#ifndef OBS_CENSOR_TEST_BUILD
+	createStatusDock(frontend, {dockFilters, dockDetails,
+		[] { return diagnostics.state(); }, recordingText, diagnosticsFolder, startDiagnosticRecording,
+		[] { diagnostics.stopRecording(); }, [] { diagnostics.resetSession(); },
+		[] { return globalPause.load(); }, [](bool value) { globalPause = value; },
+		[] { return globalManual.load(); }, [](bool value) { globalManual = value; },
+		dockInspect, dockResetFilter});
+#endif
 	return true;
+}
+
+void obs_module_unload(void)
+{
+#ifndef OBS_CENSOR_TEST_BUILD
+	destroyStatusDock();
+	diagnostics.stopService();
+	if (removeFrontendCallback)
+		removeFrontendCallback(onFrontendEvent, nullptr);
+	obs_data_array_release(legacyBinding);
+	if (hotkeyGroup)
+		signal_handler_disconnect(obs_get_signal_handler(), "hotkey_bindings_changed", onBindingChanged, nullptr);
+#endif
+	if (manualHotkey != OBS_INVALID_HOTKEY_ID)
+		obs_hotkey_unregister(manualHotkey);
+	if (pauseHotkey != OBS_INVALID_HOTKEY_ID)
+		obs_hotkey_unregister(pauseHotkey);
+#ifndef OBS_CENSOR_TEST_BUILD
+	obs_output_release(hotkeyGroup);
+#endif
 }

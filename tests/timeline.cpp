@@ -1,5 +1,8 @@
 #include "timeline.hpp"
 #include "identity.hpp"
+#include "blur-scale.hpp"
+#include "resource-idle.hpp"
+#include "global-hotkeys.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -180,5 +183,28 @@ int main()
 	missing_late_and_reset();
 	overload_and_wrap();
 	configurable_intervals();
+	auto previous = blurScale(1920, 1080, 1);
+	check(previous.width == 1920 && previous.height == 1080, "weak blur retains full working resolution");
+	for (int intensity = 2; intensity <= 99; ++intensity) {
+		const auto next = blurScale(1920, 1080, intensity);
+		check(next.step > previous.step && next.width <= previous.width && next.height <= previous.height,
+		      "blur radius grows and resolution adapts monotonically");
+		previous = next;
+	}
+	check(previous.width == 96 && previous.height == 54, "maximum blur retains the former working dimensions");
+	ResourceIdle idle;
+	constexpr auto grace = ResourceIdle::graceNs;
+	check(!idle.shouldRelease(0, true, false), "hidden source starts a grace period");
+	check(!idle.shouldRelease(grace - 1, true, false), "hidden source retains resources before ten seconds");
+	check(!idle.shouldRelease(grace, true, true), "another view cancels release");
+	check(!idle.shouldRelease(grace + 1, true, false), "a new grace period starts on the next hide");
+	check(idle.shouldRelease(2 * grace + 1, true, false), "hidden source releases at ten seconds");
+	check(!idle.shouldRelease(2 * grace + 2, true, true), "visible source can resume");
+	check(idle.shouldRelease(2 * grace + 3, false, true), "disabled filter releases without grace");
+	check(wantsManualMode(false, true) && wantsManualMode(true, true), "global pause applies to all filters");
+	check(!wantsManualMode(false, false) && wantsManualMode(true, false),
+	      "resuming respects each saved mode");
+	check(manualStrength(0) == 50 && manualStrength(25) == 25 && manualStrength(100) == 100,
+	      "manual coverage uses fifty at zero and respects other strengths");
 	std::cout << "Timeline checks passed\n";
 }

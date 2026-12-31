@@ -36,6 +36,11 @@ if (-not (Test-Path (Join-Path $sourceRoot 'obs-studio-33.0.3-sources/libobs/obs
     if ($LASTEXITCODE -ne 0) { throw 'Could not extract libobs headers' }
 }
 
+if (-not (Test-Path -LiteralPath "$sourceRoot/obs-studio-33.0.3-sources/frontend/api/obs-frontend-api.h")) {
+    & tar.exe -xf $sources -C $sourceRoot 'obs-studio-33.0.3-sources/frontend/api'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not extract OBS frontend headers' }
+}
+
 foreach ($package in @(@{Archive = $ort; Path = 'detector/ort'}, @{Archive = $dml; Path = 'detector/dml'})) {
     $destination = Join-Path $deps $package.Path
     $completed = Join-Path $destination '.extracted'
@@ -45,4 +50,15 @@ foreach ($package in @(@{Archive = $ort; Path = 'detector/ort'}, @{Archive = $dm
         if ($LASTEXITCODE -ne 0) { throw "Could not extract $($package.Archive)" }
         New-Item -ItemType File -Path $completed -Force | Out-Null
     }
+}
+
+# Build against the Qt SDK pinned by OBS 33.0.3. OBS supplies the runtime DLLs.
+$qtUrl = 'https://github.com/obsproject/obs-deps/releases/download/2026-10-23/windows-deps-qt6-2026-10-23-x64.zip'
+$qt = Get-VerifiedArchive $qtUrl 'obs-qt-2026-10-23-x64.zip' '78cd7a138464bb6edcdd3b85fcd63a5a7c69e369629963f3bc395bab74fb3f47'
+$qtRoot = Join-Path $deps 'obs-qt-2026-10-23-x64'
+if (-not (Test-Path -LiteralPath "$qtRoot/.extracted")) {
+    New-Item -ItemType Directory -Force $qtRoot | Out-Null
+    & tar.exe -xf $qt -C $qtRoot
+    if ($LASTEXITCODE -ne 0) { throw 'Could not extract Qt SDK headers and libraries' }
+    New-Item -ItemType File -Path "$qtRoot/.extracted" -Force | Out-Null
 }
