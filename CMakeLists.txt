@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(BlurGuard VERSION 0.6.2 LANGUAGES CXX)
+project(BlurGuard VERSION 0.6.5 LANGUAGES CXX)
 
 option(CENSOR_CORE_ONLY "Build the timeline checks without OBS" OFF)
 option(BG_NV12_EXPERIMENT "Use the experimental NV12 delay buffer with BGRA fallback" ON)
@@ -46,6 +46,13 @@ if(BUILD_TESTING)
   add_test(NAME audio-sync COMMAND "${CMAKE_COMMAND}" -E env
     --modify "PATH=path_list_prepend:${censor_obs_runtime}/bin/64bit" "$<TARGET_FILE:audio-sync-check>")
   set_tests_properties(audio-sync PROPERTIES TIMEOUT 10)
+  add_executable(shared-options-check tests/shared-options.cpp)
+  target_include_directories(shared-options-check PRIVATE src)
+  target_link_libraries(shared-options-check PRIVATE OBS::libobs)
+  censor_compile(shared-options-check)
+  add_test(NAME shared-options COMMAND "${CMAKE_COMMAND}" -E env
+    --modify "PATH=path_list_prepend:${censor_obs_runtime}/bin/64bit" "$<TARGET_FILE:shared-options-check>")
+  set_tests_properties(shared-options PROPERTIES TIMEOUT 10)
 endif()
 
 set(module obs-censor)
@@ -114,7 +121,7 @@ else()
     message(FATAL_ERROR "Invalid BlurGuard publisher certificate fingerprint")
   endif()
   add_compile_definitions(BG_PUBLISHER_SHA256="${BG_PUBLISHER_SHA256}")
-  add_compile_definitions(BG_VERSION="${PROJECT_VERSION}-beta.1")
+  add_compile_definitions(BG_VERSION="${PROJECT_VERSION}-beta.2")
   target_sources(${module} PRIVATE src/detector.cpp src/diagnostics.cpp src/diagnostics-export.cpp)
   target_link_libraries(${module} PRIVATE Censor::DirectML bcrypt pdh psapi)
   install(FILES ${censor_runtime_files} DESTINATION "${module}")

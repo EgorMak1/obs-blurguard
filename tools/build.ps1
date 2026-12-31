@@ -54,24 +54,24 @@ foreach ($variant in $variants) {
     $dist = Join-Path $root 'dist'
     New-Item -ItemType Directory -Force $dist | Out-Null
     $archive = switch ($variant) {
-        Test { 'BlurGuard-test-0.6.2-beta.1-win64.zip' }
-        Nv12Test { 'BlurGuard-test-NV12-0.6.2-beta.1-win64.zip' }
-        Nv12 { 'BlurGuard-NV12-0.6.2-beta.1-win64.zip' }
-        Bgra { 'BlurGuard-BGRA-0.6.2-beta.1-win64.zip' }
-        Production { 'BlurGuard-0.6.2-beta.1-win64.zip' }
+        Test { 'BlurGuard-test-0.6.5-beta.2-win64.zip' }
+        Nv12Test { 'BlurGuard-test-NV12-0.6.5-beta.2-win64.zip' }
+        Nv12 { 'BlurGuard-NV12-0.6.5-beta.2-win64.zip' }
+        Bgra { 'BlurGuard-BGRA-0.6.5-beta.2-win64.zip' }
+        Production { 'BlurGuard-0.6.5-beta.2-win64.zip' }
     }
     $zip = Join-Path $dist $archive
     Compress-Archive -LiteralPath (Join-Path $stage $module) -DestinationPath $zip -Force
     if ($Mode -eq 'Compare' -and $variant -eq 'Production') {
-        Copy-Item -LiteralPath $zip -Destination (Join-Path $dist 'BlurGuard-NV12-0.6.2-beta.1-win64.zip') -Force
+        Copy-Item -LiteralPath $zip -Destination (Join-Path $dist 'BlurGuard-NV12-0.6.5-beta.2-win64.zip') -Force
     }
     Get-FileHash -LiteralPath $zip
 }
 
 if ($Mode -eq 'Compare') {
     $dist = Join-Path $root 'dist'
-    $checksums = foreach ($name in 'BlurGuard-BGRA-0.6.2-beta.1-win64.zip','BlurGuard-NV12-0.6.2-beta.1-win64.zip') {
+    $checksums = foreach ($name in 'BlurGuard-BGRA-0.6.5-beta.2-win64.zip','BlurGuard-NV12-0.6.5-beta.2-win64.zip') {
         "$((Get-FileHash -LiteralPath (Join-Path $dist $name)).Hash.ToLowerInvariant())  $name"
     }
-    $checksums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS-comparison-0.6.2-beta.1.txt') -Encoding ascii
+    $checksums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS-comparison-0.6.5-beta.2.txt') -Encoding ascii
 }

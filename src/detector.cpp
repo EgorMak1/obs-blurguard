@@ -18,7 +18,6 @@ namespace {
 
 constexpr std::size_t coordinates = 4;
 constexpr std::size_t classes = 18;
-constexpr std::array<std::size_t, 6> blockedClasses{2, 3, 4, 5, 6, 14};
 constexpr std::array<std::string_view, classes> classNames{
 	"FEMALE_GENITALIA_COVERED",
 	"FACE_FEMALE",
@@ -111,8 +110,8 @@ Decision evaluate(const std::vector<float> &values, std::size_t anchors, Detecti
 			return Decision::failed;
 	}
 	Detection strongest{};
-	for (const auto label : blockedClasses) {
-		if (!hideMaleBreast && label == 5)
+	for (std::size_t label = 0; label < classes; ++label) {
+		if (!Detector::blocksClass(label, hideMaleBreast))
 			continue;
 		const auto *scores = values.data() + (coordinates + label) * anchors;
 		const auto score = *std::max_element(scores, scores + anchors);

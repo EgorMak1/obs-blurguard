@@ -10,6 +10,12 @@ namespace censor {
 
 class Detector {
 public:
+	static constexpr bool hideMaleByDefault = false;
+	static constexpr bool blocksClass(std::size_t label, bool hideMale = hideMaleByDefault)
+	{
+		return label == 2 || label == 3 || label == 4 || (label == 5 && hideMale) ||
+		       label == 6 || label == 14;
+	}
 	enum class Model { detail, fast };
 	static constexpr int side(Model model) { return model == Model::fast ? 320 : 640; }
 
@@ -24,7 +30,7 @@ public:
 	// Input is a contiguous square RGB float32 tensor in NCHW order, range [0,1].
 	// Call from a single inference worker.
 	Decision classify(const float *rgbChw, Detection *hit = nullptr, float threshold = 0.25f,
-			  bool hideMaleBreast = true);
+			  bool hideMaleBreast = hideMaleByDefault);
 	GraphAssignment graphAssignment() const noexcept;
 
 private:

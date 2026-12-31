@@ -145,6 +145,27 @@ void overload_and_wrap()
 	}
 }
 
+void release_manual_after_reset()
+{
+	for (const auto decision : {Decision::pending, Decision::failed, Decision::overloaded,
+				    Decision::blocked, Decision::clean}) {
+		Timeline timeline;
+		const auto previous = timeline.push(0);
+		timeline.reset();
+		const auto frame = timeline.push(interval);
+		check(!timeline.resolve(previous.id, Decision::clean), "previous source cannot authorize the new frame");
+		if (decision != Decision::pending)
+			check(timeline.resolve(frame.id, decision), "resolve new source");
+		const auto due = interval + delayNs;
+		check(timeline.select(due - 1, true).reason == BlockReason::manual, "manual during warmup");
+		check(timeline.select(due, true).reason == BlockReason::manual, "manual on first eligible frame");
+		const auto released = timeline.select(due, false);
+		check(released.frame && released.frame->id == frame.id, "same new frame after release");
+		check((released.reason == BlockReason::clear) == (decision == Decision::clean),
+		      "only a clean decision may show the raw frame after release");
+	}
+}
+
 void configurable_intervals()
 {
 	Timeline timeline;
@@ -182,6 +203,7 @@ int main()
 	late_detection_after_reuse_of_texture_slot();
 	missing_late_and_reset();
 	overload_and_wrap();
+	release_manual_after_reset();
 	configurable_intervals();
 	auto previous = blurScale(1920, 1080, 1);
 	check(previous.width == 1920 && previous.height == 1080, "weak blur retains full working resolution");
@@ -194,11 +216,12 @@ int main()
 	check(previous.width == 96 && previous.height == 54, "maximum blur retains the former working dimensions");
 	ResourceIdle idle;
 	constexpr auto grace = ResourceIdle::graceNs;
+	static_assert(grace == 5'000'000'000);
 	check(!idle.shouldRelease(0, true, false), "hidden source starts a grace period");
-	check(!idle.shouldRelease(grace - 1, true, false), "hidden source retains resources before ten seconds");
+	check(!idle.shouldRelease(grace - 1, true, false), "hidden source retains resources before five seconds");
 	check(!idle.shouldRelease(grace, true, true), "another view cancels release");
 	check(!idle.shouldRelease(grace + 1, true, false), "a new grace period starts on the next hide");
-	check(idle.shouldRelease(2 * grace + 1, true, false), "hidden source releases at ten seconds");
+	check(idle.shouldRelease(2 * grace + 1, true, false), "hidden source releases at five seconds");
 	check(!idle.shouldRelease(2 * grace + 2, true, true), "visible source can resume");
 	check(idle.shouldRelease(2 * grace + 3, false, true), "disabled filter releases without grace");
 	check(wantsManualMode(false, true) && wantsManualMode(true, true), "global pause applies to all filters");

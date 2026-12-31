@@ -30,6 +30,7 @@
 #include "diagnostics.hpp"
 #include "model-integrity.hpp"
 #include "filter-defaults.hpp"
+#include "shared-options.hpp"
 #include "status-dock.hpp"
 #include <obs-frontend-api.h>
 #include <util/config-file.h>
@@ -71,6 +72,63 @@ decltype(&obs_frontend_get_main_window_handle) frontendWindow{};
 std::mutex legacyBindingMutex;
 obs_data_array_t *legacyBinding{};
 bool profileReady{};
+enum class SharedPhase { local, loading, ready, failed };
+std::atomic<SharedPhase> sharedPhase{SharedPhase::local};
+std::atomic<uint64_t> sharedRevision{};
+std::mutex optionsMutex;
+std::optional<SharedOptions> sharedOptions;
+std::string optionsFile;
+std::atomic<uint64_t> saveAfter{};
+std::atomic<bool> saveQueued{};
+std::optional<SharedOptions> lastSavedOptions;
+bool lastSavedManual{};
+bool frontendReady{};
+decltype(&obs_frontend_remove_save_callback) removeSaveCallback{};
+void prepareSharedOptions();
+
+void requestOptionsSave()
+{
+	saveAfter = os_gettime_ns() + 200'000'000;
+}
+
+void saveOptions(obs_data_t *, bool saving, void *)
+{
+	if (!saving || sharedPhase.load() != SharedPhase::ready)
+		return;
+	SharedOptions current;
+	{
+		std::lock_guard lock(optionsMutex);
+		if (!sharedOptions)
+			return;
+		current = *sharedOptions;
+	}
+	current.value[SharedOptions::mode] = globalPause.load();
+	const auto manual = globalManual.load();
+	if (lastSavedOptions == current && lastSavedManual == manual)
+		return;
+	auto data = newSettings();
+	current.write(data.get());
+	obs_data_set_int(data.get(), "schema", 1);
+	obs_data_set_bool(data.get(), "manual_blur", manual);
+	if (!obs_data_save_json_safe(data.get(), optionsFile.c_str(), "tmp", "bak"))
+		blog(LOG_ERROR, "[BlurGuard] Unable to save shared settings. Check the plugin configuration folder.");
+	else {
+		lastSavedOptions = current;
+		lastSavedManual = manual;
+	}
+}
+
+void flushOptionsIfDue(uint64_t now)
+{
+	auto deadline = saveAfter.load();
+	if (!deadline || deadline > now || saveQueued.load() || !saveAfter.compare_exchange_strong(deadline, 0))
+		return;
+	saveQueued = true;
+	obs_queue_task(OBS_TASK_UI, [](void *) {
+		saveOptions(nullptr, true, nullptr);
+		saveQueued = false;
+	}, nullptr, false);
+}
 obs_output_t *hotkeyGroup{};
 thread_local bool loadingBindings{};
 
@@ -144,8 +202,8 @@ INT_PTR CALLBACK controlsDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM
 		return TRUE;
 	case WM_COMMAND:
 		switch (LOWORD(wParam)) {
-		case 101: globalManual = IsDlgButtonChecked(dialog, 101) == BST_CHECKED; return TRUE;
-		case 102: globalPause = IsDlgButtonChecked(dialog, 102) == BST_CHECKED; return TRUE;
+		case 101: globalManual = IsDlgButtonChecked(dialog, 101) == BST_CHECKED; requestOptionsSave(); return TRUE;
+		case 102: globalPause = IsDlgButtonChecked(dialog, 102) == BST_CHECKED; requestOptionsSave(); return TRUE;
 		case IDCANCEL: EndDialog(dialog, 0); return TRUE;
 		}
 		break;
@@ -177,6 +235,15 @@ void loadGlobalBinding(config_t *config, obs_hotkey_id id, const char *name)
 
 void onFrontendEvent(enum obs_frontend_event event, void *)
 {
+	if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING || event == OBS_FRONTEND_EVENT_EXIT) {
+		saveOptions(nullptr, true, nullptr);
+		sharedPhase = SharedPhase::loading;
+	}
+	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING ||
+	    (frontendReady && event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED)) {
+		frontendReady = true;
+		prepareSharedOptions();
+	}
 	if (event == OBS_FRONTEND_EVENT_EXIT) {
 		destroyStatusDock();
 		return;
@@ -221,6 +288,13 @@ void connectFrontend(HMODULE library)
 	const auto remove = reinterpret_cast<decltype(removeFrontendCallback)>(
 		GetProcAddress(library, "obs_frontend_remove_event_callback"));
 	if (frontendConfig && add && remove) {
+		const auto addSave = reinterpret_cast<decltype(&obs_frontend_add_save_callback)>(
+			GetProcAddress(library, "obs_frontend_add_save_callback"));
+		removeSaveCallback = reinterpret_cast<decltype(removeSaveCallback)>(
+			GetProcAddress(library, "obs_frontend_remove_save_callback"));
+		if (addSave && removeSaveCallback)
+			addSave(saveOptions, nullptr);
+		sharedPhase = SharedPhase::loading;
 		add(onFrontendEvent, nullptr);
 		removeFrontendCallback = remove;
 		if (hotkeyGroup)
@@ -753,7 +827,7 @@ private:
 	std::string path_;
 	Model model_{Model::detail};
 	int sensitivity_{75};
-	bool hideMaleBreast_{true};
+	bool hideMaleBreast_{Detector::hideMaleByDefault};
 	uint64_t modelVersion_{};
 	std::atomic<uint64_t> captureEpoch_{};
 	std::atomic<ModelState> state_{ModelState::empty};
@@ -800,6 +874,9 @@ const char *reasonText(BlockReason reason)
 }
 
 struct OutputHistory {
+#ifndef OBS_CENSOR_TEST_BUILD
+	LoadWarning load;
+#endif
 	Size size{};
 	const char *current{"Status.Warming"};
 	const char *last{};
@@ -852,6 +929,10 @@ public:
 	void initialize(obs_data_t *settings)
 	{
 		signal_handler_connect(obs_source_get_signal_handler(source_), "enable", onEnabled, this);
+#ifndef OBS_CENSOR_TEST_BUILD
+		// Defer the first model load until OBS actually uses this capture.
+		suspended_ = sharedPhase.load() != SharedPhase::local;
+#endif
 		update(settings);
 	}
 
@@ -866,7 +947,8 @@ public:
 			appliedGlobalPause_.load() != globalPause.load();
 		const char *reason = (recent && !transitioning && history_.tick) ? history_.current : "Status.Warming";
 		const bool zero = operatingMode_.load() == OperatingMode::automatic && blurIntensity_.load() == 0;
-		return protectionStatus(obs_source_enabled(source_), active, zero, reason, history_.blurred);
+		return protectionStatus(obs_source_enabled(source_), active, zero, reason, history_.blurred,
+					history_.load.active());
 	}
 
 	ProtectionCheck inspectProtection()
@@ -1020,11 +1102,58 @@ public:
 	}
 #endif
 
-	void update(obs_data_t *settings)
+	void update(obs_data_t *settings, bool edit = false)
 	{
+#ifndef OBS_CENSOR_TEST_BUILD
+		const auto phase = sharedPhase.load();
+		if (phase == SharedPhase::loading || phase == SharedPhase::failed)
+			return;
+		if (phase == SharedPhase::ready) {
+			const auto incoming = SharedOptions::read(settings);
+			SharedOptions effective;
+			{
+				std::lock_guard lock(optionsMutex);
+				if (!sharedOptions && incoming) {
+					sharedOptions = *incoming;
+					globalPause = incoming->value[SharedOptions::mode] != 0;
+					++sharedRevision;
+					requestOptionsSave();
+				}
+				if (!sharedOptions)
+					return;
+				effective = *sharedOptions;
+				effective.value[SharedOptions::mode] = globalPause.load();
+				if (edit && incoming && lastOptions_) {
+					effective.merge(*lastOptions_, *incoming);
+					if (lastOptions_->value[SharedOptions::mode] != incoming->value[SharedOptions::mode])
+						globalPause = effective.value[SharedOptions::mode] != 0;
+				}
+				if (*sharedOptions != effective) {
+					sharedOptions = effective;
+					++sharedRevision;
+					requestOptionsSave();
+				}
+				lastOptions_ = effective;
+				optionsRevision_ = sharedRevision.load();
+			}
+			if (incoming != effective || !obs_data_get_bool(settings, "blurguard_shared_v1")) {
+				effective.write(settings);
+				obs_data_set_bool(settings, "blurguard_shared_v1", true);
+				if (obs_filter_get_parent(source_))
+					obs_source_update_properties(source_);
+			}
+		}
+#else
+		(void)edit;
+#endif
 		const bool paused = globalPause.load();
 		appliedGlobalPause_ = paused;
-		const auto requested = wantsManualMode(obs_data_get_int(settings, "operating_mode") == 1, paused)
+		bool savedManual = obs_data_get_int(settings, "operating_mode") == 1;
+#ifndef OBS_CENSOR_TEST_BUILD
+		if (phase == SharedPhase::ready)
+			savedManual = false; // The checkbox is authoritative, even on a formerly manual source.
+#endif
+		const auto requested = wantsManualMode(savedManual, paused)
 			? OperatingMode::manual : OperatingMode::automatic;
 		if (operatingMode_.load() != requested) {
 			operatingMode_ = OperatingMode::switching;
@@ -1123,6 +1252,19 @@ public:
 		const bool recentRender = lastRender && now >= lastRender && now - lastRender < sessionGap;
 		const bool inUse = parent && (obs_source_showing(parent) || obs_source_active(parent) || recentRender);
 #ifndef OBS_CENSOR_TEST_BUILD
+		const auto phase = sharedPhase.load();
+		if (phase == SharedPhase::loading || phase == SharedPhase::failed)
+			return;
+		if (phase == SharedPhase::ready)
+			flushOptionsIfDue(now);
+		if (phase == SharedPhase::ready && (optionsRevision_.load() != sharedRevision.load() ||
+						    appliedGlobalPause_.load() != globalPause.load())) {
+			if (!inUse && !suspended_.exchange(true)) {
+				resetRequested_ = true;
+				releaseAutomaticRequested_ = true;
+			}
+			updateStoredSettings();
+		}
 		if (enabled && inUse && now >= diagnosticHeartbeat_) {
 			diagnosticHeartbeat_ = now + 500'000'000;
 			const auto modelState = modelSettingsError_.load() ? ModelState::error : worker_.state();
@@ -1260,6 +1402,14 @@ public:
 			drawBlack(output);
 			recordOutput(status, actual, {});
 		};
+#ifndef OBS_CENSOR_TEST_BUILD
+		const auto phase = sharedPhase.load();
+		if (phase == SharedPhase::loading || phase == SharedPhase::failed ||
+		    (phase == SharedPhase::ready && optionsRevision_.load() != sharedRevision.load())) {
+			mask(phase == SharedPhase::failed ? "Status.SettingsError" : "Status.Warming");
+			return;
+		}
+#endif
 		if (suspended_.load() || appliedGlobalPause_.load() != globalPause.load()) {
 			mask("Status.Warming");
 			return;
@@ -1485,8 +1635,7 @@ private:
 
 	bool manualRequested() const
 	{
-		const auto *parent = obs_filter_get_parent(source_);
-		return manual_.load() || (globalManual.load() && parent && obs_source_active(parent));
+		return manual_.load() || globalManual.load();
 	}
 
 	void releaseManualTarget()
@@ -1588,6 +1737,9 @@ private:
 			return;
 		state.tick = tick;
 #ifndef OBS_CENSOR_TEST_BUILD
+		const auto id = frame ? frame->id : FrameId{};
+		state.load.observe(tick, id.session, id.sequence, worker_.queueDepth(),
+				   key == "Status.Awaiting" || key == "Status.Overloaded");
 		recordDiagnosticOutput(key, size, blurred, frame);
 #endif
 		if (key == "Status.Detected") {
@@ -1976,6 +2128,8 @@ private:
 	OutputHistory history_{};
 #ifndef OBS_CENSOR_TEST_BUILD
 	std::atomic<bool> restored_{false};
+	std::optional<SharedOptions> lastOptions_;
+	std::atomic<uint64_t> optionsRevision_{};
 	bool configured_{};
 	bool changing_{};
 #endif
@@ -2197,32 +2351,118 @@ obs_properties_t *properties(void *data)
 namespace {
 using SourceRef = std::unique_ptr<obs_source_t, decltype(&obs_source_release)>;
 
-std::vector<DockFilter> dockFilters()
+std::vector<SourceRef> collectFilters()
 {
 	std::vector<SourceRef> parents;
 	obs_enum_sources([](void *data, obs_source_t *parent) {
 		static_cast<std::vector<SourceRef> *>(data)->emplace_back(obs_source_get_ref(parent), obs_source_release);
 		return true;
 	}, &parents);
-	std::vector<DockFilter> result;
+	std::vector<SourceRef> filters;
 	for (const auto &parent : parents) {
 		if (!parent)
 			continue;
-		std::vector<SourceRef> filters;
 		obs_source_enum_filters(parent.get(), [](obs_source_t *, obs_source_t *filter, void *data) {
 			if (std::string_view(obs_source_get_id(filter)) == filterId)
 				static_cast<std::vector<SourceRef> *>(data)->emplace_back(obs_source_get_ref(filter), obs_source_release);
 		}, &filters);
-		for (const auto &filter : filters) {
-			if (!filter)
-				continue;
-			auto *instance = static_cast<Filter *>(obs_obj_get_data(filter.get()));
-			if (!instance)
-				continue;
-			const bool active = obs_source_active(parent.get());
-			const auto name = std::string(obs_source_get_name(parent.get())) + " / " + obs_source_get_name(filter.get());
-			result.push_back({obs_source_get_uuid(filter.get()), name, active, instance->dockStatus(active)});
+	}
+	return filters;
+}
+
+bool migrateOptions()
+{
+	std::unique_ptr<char, decltype(&bfree)> file(obs_module_config_path("shared-v1.json"), bfree);
+	if (!file)
+		return false;
+	optionsFile = file.get();
+	const auto path = std::filesystem::u8path(optionsFile);
+	std::filesystem::create_directories(path.parent_path());
+	std::optional<SharedOptions> chosen;
+	{
+		std::lock_guard lock(optionsMutex);
+		chosen = sharedOptions;
+		if (chosen)
+			chosen->value[SharedOptions::mode] = globalPause.load();
+	}
+	if (!chosen && std::filesystem::exists(path)) {
+		SettingsRef stored(obs_data_create_from_json_file(file.get()), obs_data_release);
+		if (!stored || obs_data_get_int(stored.get(), "schema") != 1)
+			return false;
+		chosen = SharedOptions::read(stored.get(), true);
+		if (!chosen)
+			return false;
+		globalManual = obs_data_get_bool(stored.get(), "manual_blur");
+	}
+	std::vector<MigrationSource> sources;
+	bool needsBackup = false;
+	for (const auto &filter : collectFilters()) {
+		if (!filter)
+			continue;
+		auto *parent = obs_filter_get_parent(filter.get());
+		SettingsRef data(obs_source_get_settings(filter.get()), obs_data_release);
+		auto options = SharedOptions::read(data.get());
+		if (!options)
+			return false;
+		const bool saved = std::ranges::any_of(SharedOptions::keys, [&](auto key) {
+			return obs_data_has_user_value(data.get(), key);
+		});
+		sources.push_back({obs_source_get_uuid(filter.get()), *options, parent && obs_source_active(parent),
+				   obs_source_enabled(filter.get()), saved});
+		needsBackup |= !obs_data_get_bool(data.get(), "blurguard_shared_v1");
+	}
+	if (needsBackup) {
+		const auto backup = optionsFile + ".before-" + std::to_string(os_gettime_ns()) + ".json";
+		if (std::filesystem::exists(std::filesystem::u8path(backup)) || !saveMigration(backup.c_str(), sources))
+			return false;
+	}
+	if (!chosen) {
+		if (const auto *winner = chooseSource(sources))
+			chosen = winner->options;
+	}
+	if (chosen) {
+		const auto changed = std::ranges::count_if(sources, [&](auto &s) { return s.options != *chosen; });
+		blog(LOG_INFO, "[BlurGuard] Shared settings: %zu filters, %zu different, backup=%d",
+		     sources.size(), static_cast<size_t>(changed), int(needsBackup));
+		std::lock_guard lock(optionsMutex);
+		sharedOptions = chosen;
+		globalPause = chosen->value[SharedOptions::mode] != 0;
+		++sharedRevision;
+	}
+	return true;
+}
+
+void prepareSharedOptions()
+{
+	sharedPhase = SharedPhase::loading;
+	try {
+		if (migrateOptions()) {
+			sharedPhase = SharedPhase::ready;
+			saveOptions(nullptr, true, nullptr);
+			return;
 		}
+	} catch (...) {
+		// Never overwrite individual values if the snapshot cannot be read or verified.
+	}
+	sharedPhase = SharedPhase::failed;
+	blog(LOG_ERROR, "[BlurGuard] Shared settings migration aborted. Check shared-v1.json and backup permissions.");
+}
+
+std::vector<DockFilter> dockFilters()
+{
+	std::vector<DockFilter> result;
+	for (const auto &filter : collectFilters()) {
+		if (!filter)
+			continue;
+		SourceRef parent(obs_source_get_ref(obs_filter_get_parent(filter.get())), obs_source_release);
+		if (!parent)
+			continue;
+		auto *instance = static_cast<Filter *>(obs_obj_get_data(filter.get()));
+		if (!instance)
+			continue;
+		const bool active = obs_source_active(parent.get());
+		const auto name = std::string(obs_source_get_name(parent.get())) + " / " + obs_source_get_name(filter.get());
+		result.push_back({obs_source_get_uuid(filter.get()), name, active, instance->dockStatus(active)});
 	}
 	std::ranges::sort(result, [](const DockFilter &a, const DockFilter &b) {
 		return a.name == b.name ? a.id < b.id : a.name < b.name;
@@ -2268,8 +2508,12 @@ bool obs_module_load(void)
 	globalManual = false;
 	globalPause = false;
 	const auto callback = [](void *state, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
-		if (pressed)
+		if (pressed) {
 			toggle(*static_cast<std::atomic<bool> *>(state));
+#ifndef OBS_CENSOR_TEST_BUILD
+			requestOptionsSave();
+#endif
+		}
 	};
 #ifndef OBS_CENSOR_TEST_BUILD
 	const auto frontend = GetModuleHandleW(L"obs-frontend-api.dll");
@@ -2305,7 +2549,7 @@ bool obs_module_load(void)
 		obs_data_set_default_int(settings, "sensitivity", 85);
 		obs_data_set_default_int(settings, "hold_ms", 2000);
 		obs_data_set_default_int(settings, "lead_ms", 1000);
-		obs_data_set_default_bool(settings, "hide_male_breast", true);
+		obs_data_set_default_bool(settings, "hide_male_breast", Detector::hideMaleByDefault);
 	};
 	info.load = [](void *data, obs_data_t *settings) { static_cast<Filter *>(data)->load(settings); };
 	info.save = [](void *, obs_data_t *settings) {
@@ -2330,7 +2574,7 @@ bool obs_module_load(void)
 	};
 	info.destroy = [](void *data) { delete static_cast<Filter *>(data); };
 	info.get_properties = properties;
-	info.update = [](void *data, obs_data_t *settings) { static_cast<Filter *>(data)->update(settings); };
+	info.update = [](void *data, obs_data_t *settings) { static_cast<Filter *>(data)->update(settings, true); };
 	info.filter_add = [](void *data, obs_source_t *parent) { static_cast<Filter *>(data)->connectParent(parent, true); };
 	info.filter_remove = [](void *data, obs_source_t *parent) {
 		static_cast<Filter *>(data)->connectParent(parent, false);
@@ -2345,8 +2589,8 @@ bool obs_module_load(void)
 	createStatusDock(frontend, {dockFilters, dockDetails,
 		[] { return diagnostics.state(); }, recordingText, diagnosticsFolder, startDiagnosticRecording,
 		[] { diagnostics.stopRecording(); }, [] { diagnostics.resetSession(); },
-		[] { return globalPause.load(); }, [](bool value) { globalPause = value; },
-		[] { return globalManual.load(); }, [](bool value) { globalManual = value; },
+		[] { return globalPause.load(); }, [](bool value) { globalPause = value; requestOptionsSave(); },
+		[] { return globalManual.load(); }, [](bool value) { globalManual = value; requestOptionsSave(); },
 		dockInspect, dockResetFilter});
 #endif
 	return true;
@@ -2359,6 +2603,8 @@ void obs_module_unload(void)
 	diagnostics.stopService();
 	if (removeFrontendCallback)
 		removeFrontendCallback(onFrontendEvent, nullptr);
+	if (removeSaveCallback)
+		removeSaveCallback(saveOptions, nullptr);
 	obs_data_array_release(legacyBinding);
 	if (hotkeyGroup)
 		signal_handler_disconnect(obs_get_signal_handler(), "hotkey_bindings_changed", onBindingChanged, nullptr);

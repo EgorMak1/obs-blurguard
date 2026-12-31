@@ -7,7 +7,7 @@ namespace censor {
 
 class ResourceIdle {
 public:
-	static constexpr uint64_t graceNs = 10'000'000'000;
+	static constexpr uint64_t graceNs = 5'000'000'000;
 
 	bool shouldRelease(uint64_t now, bool enabled, bool inUse)
 	{

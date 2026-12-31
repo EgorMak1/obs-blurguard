@@ -14,17 +14,17 @@ BlurGuard is a Windows OBS Studio effect filter. It analyzes a selected window o
 
 Scroll to the installed version under **Docks → BlurGuard → Statistics** to check manually or disable startup checks. By default one background request retrieves up to 100 public releases from GitHub per OBS launch. GitHub sees your network address. No screen data, device details, settings or diagnostics are sent. Only stable versions are considered. Install betas manually. Offline use remains available.
 
-**0.6.2-beta.1** can check for releases. In-plugin installer downloads are disabled until a publisher certificate is pinned. Update this beta manually with the EXE or ZIP. The plugin never exits OBS or launches an installer.
+**0.6.5-beta.2** can check for releases. In-plugin installer downloads are disabled until a publisher certificate is pinned. Update this beta manually with the EXE or ZIP. The plugin never exits OBS or launches an installer.
 
 ## BlurGuard dock
 
-Open **Docks → BlurGuard** to see whether manual cover is enabled for the active scene and what the selected filter is showing. If there are multiple filters, choose a source from the list. The manual blur button and detection toggle use the same controls as the global BlurGuard hotkeys. Resuming detection affects filters set to automatic mode. **Statistics** shows the selected filter’s session counters and provides controls to record diagnostics, open their folder, save a report or reset the counters. OBS saves the dock layout.
+Open **Docks → BlurGuard** to see whether manual cover is enabled across scenes and what the selected filter is showing. If there are multiple filters, choose a source from the list. The manual blur button and detection toggle use the same controls as the global BlurGuard hotkeys. Mode, manual blur, model, blur strength, sensitivity, lead, hold and male chest detection are shared. Custom model paths and audio links remain local to each filter. Before migration, copy your scene collection for rollback. Initial settings prefer an active configured filter, breaking ties by UUID. The original processing values are backed up in plugin_config/obs-censor/shared-v1.json.before-*.json. **Statistics** shows the selected filter’s session counters and provides controls to record diagnostics, open their folder, save a report or reset the counters. OBS saves the dock layout.
 
 ### Preflight check
 
 With the source visible in OBS, select its filter in the BlurGuard dock and choose **Check protection**. The report shows the filter and detector state, model file integrity, DirectML assignment, shader availability, video buffer and linked audio offset. Use a local recording to evaluate detection accuracy and actual audio sync.
 
-Under **Statistics**, **Reset filter settings** restores the selected filter's defaults after confirmation. Set custom model paths and the audio source again if needed. Confirm model availability before returning to automatic protection.
+Under **Statistics**, **Reset filter settings** restores shared picture settings and resets only the selected filter’s audio link and custom paths. Set custom model paths and the audio source again if needed. Confirm model availability before returning to automatic protection.
 
 ## Installation
 
@@ -40,9 +40,9 @@ Under **Statistics**, **Reset filter settings** restores the selected filter's d
 3. Use **Add Existing** to reuse one filtered capture in another scene. Add the webcam and overlays as separate sources and check that no separate copy of the same capture bypasses the filter.
 4. Choose the movie audio source in advanced settings. Use a single application audio capture path. Avoid duplicates through Desktop Audio or monitoring. Automatic detection adds 2000 ms to the selected source's offset (+80 becomes +2080 ms). Exactly +2000 ms is treated as existing compensation. Offsets outside the mixer's supported range are left unchanged. Blurring keeps audio playing.
 5. **Manual mode needs no extra 2000 ms.** When the last linked automatic filter stops, BlurGuard restores the previous value unless you edited it. If you entered +2000 ms solely for BlurGuard, switch to manual mode and restore your original calibration (usually 0 ms) in Advanced Audio Properties. Adjust calibration with detection off. Leave the microphone, webcam and stream delay alone. Verify sync in a local recording.
-5. In **Settings → Hotkeys**, scroll to the **BlurGuard** group and assign **Toggle manual blur in the active scene**. Clear any text left in the filter box. It covers sources with BlurGuard enabled in the current program scene. Press again to resume the configured modes. A preview-only scene is unaffected unless it shares the same source. The optional detection pause and manual command are also available under **Tools → BlurGuard**.
+6. Under **Settings → Hotkeys → BlurGuard**, optionally assign **Toggle manual blur** and **Toggle automatic detection**. The first covers enabled filters across all scenes including preview. At 0% manual blur temporarily uses 50%. At 100% it blacks out the source. The second matches the dock checkbox.
 
-Advanced controls include detection sensitivity, how long blur stays on after detection, how far it starts before detection when frames are available, and whether exposed male breasts are covered.
+Advanced controls include detection sensitivity, how long blur stays on after detection, how far it starts before detection when frames are available, and whether to blur a bare male chest. This option is off by default. Previous preferences are preserved. Exposed female breasts and exposed buttocks remain enabled for detection. Clothed buttocks do not trigger blur on their own.
 
 ## Limitations
 

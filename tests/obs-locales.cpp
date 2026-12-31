@@ -45,6 +45,14 @@ bool checkReset()
 
 bool check(obs_module_t *module, bool russian)
 {
+	auto *defaults = obs_get_source_defaults("obs_censor_filter");
+	if (!defaults)
+		return false;
+	const bool maleAllowed = obs_data_has_default_value(defaults, "hide_male_breast") &&
+				 !obs_data_get_bool(defaults, "hide_male_breast");
+	obs_data_release(defaults);
+	if (!maleAllowed)
+		return false;
 	auto *props = obs_get_source_properties("obs_censor_filter");
 	if (!props)
 		return false;
@@ -64,6 +72,8 @@ bool check(obs_module_t *module, bool russian)
 
 	ok &= expect(obs_module_get_locale_text(module, "Status.Overloaded"),
 		     russian ? "Закрыто · перегрузка конвейера анализа" : "Blackout · analysis overloaded", "status");
+	ok &= expect(obs_module_get_locale_text(module, "Dock.HighLoad"),
+		     russian ? "Анализ не успевает. Защита включена." : "Analysis is falling behind. Protection is on.", "load");
 	ok &= expect(obs_module_get_locale_text(module, "Controls.Close"), russian ? "Закрыть" : "Close", "controls");
 
 	ok &= expect(obs_module_get_locale_text(module, "Dock.Analysis"),
@@ -91,11 +101,11 @@ bool check(obs_module_t *module, bool russian)
 		std::string_view expected;
 		const bool grouped = obs_hotkey_get_registerer_type(key) == OBS_HOTKEY_REGISTERER_OUTPUT;
 		if (name == "BlurGuard.GlobalManual")
-			expected = found.russian ? "Включить или снять размытие активной сцены"
-						 : "Toggle manual blur in the active scene";
+			expected = found.russian ? "Включить или снять ручное размытие"
+						 : "Toggle manual blur";
 		else if (name == "BlurGuard.GlobalAnalysis")
-			expected = found.russian ? "Приостановить или вернуть распознавание"
-						 : "Pause or resume automatic detection";
+			expected = found.russian ? "Включить или выключить автоматическое распознавание"
+						 : "Toggle automatic detection";
 		if (!expected.empty()) {
 			++found.count;
 			std::string_view description = obs_hotkey_get_description(key);
